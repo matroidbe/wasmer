@@ -324,7 +324,6 @@ mod tests {
     ///
     /// See [#4284](https://github.com/wasmerio/wasmer/issues/4284) for more.
     #[test]
-    #[cfg_attr(not(feature = "host-reqwest"), ignore = "Requires a HTTP client")]
     #[ignore = "Unconditionally aborts (CC #4284)"]
     fn test_console_dash_tty_with_args_and_env() {
         let tokio_rt = tokio::runtime::Runtime::new().unwrap();

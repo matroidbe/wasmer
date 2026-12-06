@@ -7,7 +7,10 @@ pub(crate) mod error;
 pub(crate) mod tunables;
 pub mod vm;
 
-pub use engine::NativeEngineExt;
+pub use engine::{
+    NativeEngineExt, PendingModuleActivation, SerializedLinearMemoryPlan,
+    SerializedLinearMemoryStyle,
+};
 pub use entities::*;
 pub use tunables::*;
 
@@ -16,7 +19,8 @@ pub use wasmer_compiler::{
     CompilerConfig, FunctionMiddleware, MiddlewareReaderState, ModuleMiddleware, wasmparser,
 };
 
-pub use wasmer_compiler::{Artifact, EngineBuilder, Features, Tunables};
+pub use shared_buffer::OwnedBuffer;
+pub use wasmer_compiler::{Artifact, CodeMemoryPolicy, EngineBuilder, Features, Tunables};
 
 pub use wasmer_types::MiddlewareError;
 pub use wasmer_types::target::{Architecture, CpuFeature, OperatingSystem, Target, Triple};

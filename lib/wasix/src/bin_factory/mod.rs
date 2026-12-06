@@ -13,6 +13,7 @@ use shared_buffer::OwnedBuffer;
 use virtual_fs::{AsyncReadExt, FileSystem};
 use wasmer::FunctionEnvMut;
 use wasmer_package::utils::from_bytes;
+use wasmer_types::ModuleHash;
 
 mod binary_package;
 mod exec;
@@ -21,7 +22,7 @@ pub use self::{
     binary_package::*,
     exec::{
         import_package_mounts, package_command_by_name, run_exec, spawn_exec, spawn_exec_module,
-        spawn_exec_wasm, spawn_load_module,
+        spawn_exec_module_with_preinitialized_memory_image, spawn_exec_wasm, spawn_load_module,
     },
 };
 use crate::{
@@ -31,6 +32,7 @@ use crate::{
         task::TaskJoinHandle,
     },
     runtime::module_cache::HashedModuleData,
+    state::{PreinitializedMemoryImageHandle, PreinitializedMemoryImageMode},
 };
 
 #[derive(Debug, Clone)]
@@ -38,14 +40,61 @@ pub struct BinFactory {
     pub(crate) commands: Commands,
     runtime: Arc<dyn Runtime + Send + Sync + 'static>,
     pub(crate) local: Arc<RwLock<HashMap<String, Option<Arc<BinaryPackage>>>>>,
+    sealed_modules: Arc<HashMap<String, SealedExecutable>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SealedExecutable {
+    module_hash: ModuleHash,
+    preinitialized_memory_image: Option<PreinitializedMemoryImageHandle>,
+}
+
+enum SealedAliasLookup<'a> {
+    Match(&'a SealedExecutable),
+    Denied,
+    Unsealed,
+}
+
+fn lookup_sealed_alias<'a>(
+    sealed_modules: &'a HashMap<String, SealedExecutable>,
+    name: &str,
+) -> SealedAliasLookup<'a> {
+    if let Some(executable) = sealed_modules.get(name) {
+        SealedAliasLookup::Match(executable)
+    } else if sealed_modules.is_empty() {
+        SealedAliasLookup::Unsealed
+    } else {
+        SealedAliasLookup::Denied
+    }
 }
 
 impl BinFactory {
     pub fn new(runtime: Arc<dyn Runtime + Send + Sync + 'static>) -> BinFactory {
+        Self::new_with_sealed_modules(runtime, HashMap::new())
+    }
+
+    pub(crate) fn new_with_sealed_modules(
+        runtime: Arc<dyn Runtime + Send + Sync + 'static>,
+        sealed_modules: HashMap<String, (ModuleHash, Option<PreinitializedMemoryImageHandle>)>,
+    ) -> BinFactory {
         BinFactory {
             commands: Commands::new_with_builtins(runtime.clone()),
             runtime,
             local: Arc::new(RwLock::new(HashMap::new())),
+            sealed_modules: Arc::new(
+                sealed_modules
+                    .into_iter()
+                    .map(|(path, (module_hash, preinitialized_memory_image))| {
+                        (
+                            path,
+                            SealedExecutable {
+                                module_hash,
+                                preinitialized_memory_image,
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -101,7 +150,7 @@ impl BinFactory {
         self.get_executable(name, fs)
             .await
             .and_then(|executable| match executable {
-                Executable::Wasm(_) => None,
+                Executable::Wasm(_) | Executable::SealedModule(_) => None,
                 Executable::BinaryPackage(pkg) => Some(pkg),
             })
     }
@@ -123,6 +172,27 @@ impl BinFactory {
 
             // Execute
             match executable {
+                Executable::SealedModule(executable) => {
+                    let mut env = env;
+                    env.process.module_hash = executable.module_hash;
+                    let module = self
+                        .runtime
+                        .module_cache()
+                        .load(executable.module_hash, &self.runtime.engine())
+                        .await
+                        .map_err(SpawnError::CacheError)?;
+                    let image = executable
+                        .preinitialized_memory_image
+                        .map(|image| image.load().map(PreinitializedMemoryImageMode::Apply))
+                        .transpose()
+                        .map_err(|message| SpawnError::ModuleLoad { message })?;
+                    spawn_exec_module_with_preinitialized_memory_image(
+                        module,
+                        env,
+                        &self.runtime,
+                        image,
+                    )
+                }
                 Executable::Wasm(bytes) => {
                     let data = HashedModuleData::new(bytes.clone());
                     spawn_exec_wasm(data, name.as_str(), env, &self.runtime).await
@@ -145,6 +215,13 @@ impl BinFactory {
         parent_ctx: Option<&FunctionEnvMut<'_, WasiEnv>>,
         builder: &mut Option<WasiEnv>,
     ) -> Result<TaskJoinHandle, SpawnError> {
+        // Syscall paths consult built-ins before `spawn`, so the sealed policy
+        // must close this resolver too. Otherwise an undeclared host command
+        // (currently `/bin/wasmer`) could bypass the exact manifest closure.
+        if !self.sealed_modules.is_empty() {
+            return Err(SpawnError::BinaryNotFound { binary: name });
+        }
+
         // We check for built in commands
         if let Some(parent_ctx) = parent_ctx {
             if self.commands.exists(name.as_str()) {
@@ -164,6 +241,17 @@ impl BinFactory {
         name: &str,
         fs: Option<&dyn FileSystem>,
     ) -> Option<Executable> {
+        // A sealed registry is an exact immutable-executable policy. Once it is
+        // present, an unknown alias is denied before consulting mutable guest
+        // filesystem state.
+        match lookup_sealed_alias(&self.sealed_modules, name) {
+            SealedAliasLookup::Match(executable) => {
+                return Some(Executable::SealedModule(executable.clone()));
+            }
+            SealedAliasLookup::Denied => return None,
+            SealedAliasLookup::Unsealed => {}
+        }
+
         let name = name.to_string();
 
         // Return early if the path is already cached
@@ -209,7 +297,44 @@ impl BinFactory {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_aliases_are_exact_and_close_the_executable_namespace() {
+        let module_hash = ModuleHash::from_bytes([0x5a; 32]);
+        let sealed_modules = HashMap::from([(
+            "/bin/postgres".to_string(),
+            SealedExecutable {
+                module_hash,
+                preinitialized_memory_image: None,
+            },
+        )]);
+
+        match lookup_sealed_alias(&sealed_modules, "/bin/postgres") {
+            SealedAliasLookup::Match(executable) => {
+                assert_eq!(executable.module_hash, module_hash)
+            }
+            _ => panic!("exact sealed alias was not resolved"),
+        }
+        assert!(matches!(
+            lookup_sealed_alias(&sealed_modules, "postgres"),
+            SealedAliasLookup::Denied
+        ));
+        assert!(matches!(
+            lookup_sealed_alias(&sealed_modules, "/bin/Postgres"),
+            SealedAliasLookup::Denied
+        ));
+        assert!(matches!(
+            lookup_sealed_alias(&HashMap::new(), "/bin/postgres"),
+            SealedAliasLookup::Unsealed
+        ));
+    }
+}
+
 pub enum Executable {
+    SealedModule(SealedExecutable),
     Wasm(OwnedBuffer),
     BinaryPackage(Arc<BinaryPackage>),
 }

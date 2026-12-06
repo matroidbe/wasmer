@@ -1,4 +1,5 @@
 use super::*;
+use crate::WasiFs;
 use crate::syscalls::*;
 
 /// ### `fd_seek()`
@@ -55,7 +56,6 @@ pub(crate) fn fd_seek_internal(
 ) -> Result<Result<Filesize, Errno>, WasiError> {
     let env = ctx.data();
     let state = env.state.clone();
-    let (memory, _) = unsafe { env.get_memory_and_wasi_state(&ctx, 0) };
     let fd_entry = wasi_try_ok_ok!(state.fs.get_fd(fd));
 
     if !fd_entry.inner.rights.contains(Rights::FD_SEEK) {
@@ -85,55 +85,15 @@ pub(crate) fn fd_seek_internal(
             }
         }
         Whence::End => {
-            use std::io::SeekFrom;
-            let mut guard = fd_entry.inode.write();
-            let deref_mut = guard.deref_mut();
-            match deref_mut {
-                Kind::File { handle, .. } => {
-                    // TODO: remove allow once inodes are refactored (see comments on [`WasiState`])
-                    #[allow(clippy::await_holding_lock)]
-                    if let Some(handle) = handle {
-                        let handle = handle.clone();
-                        let fd_offset = fd_entry.inner.offset.clone();
-                        drop(guard);
-
-                        wasi_try_ok_ok!(__asyncify(ctx, None, async move {
-                            let mut handle = handle.write().unwrap();
-                            let end = handle
-                                .seek(SeekFrom::End(offset))
-                                .await
-                                .map_err(map_io_err)?;
-
-                            // Keep updating the original file description offset even if this
-                            // numeric FD was concurrently closed or reused.
-                            fd_offset.store(end, Ordering::Release);
-                            Ok(())
-                        })?);
-                    } else {
-                        return Ok(Err(Errno::Inval));
-                    }
-                }
-                Kind::Symlink { .. } => {
-                    unimplemented!("wasi::fd_seek not implemented for symlinks")
-                }
-                Kind::Dir { .. }
-                | Kind::Root { .. }
-                | Kind::Socket { .. }
-                | Kind::PipeRx { .. }
-                | Kind::PipeTx { .. }
-                | Kind::DuplexPipe { .. }
-                | Kind::EventNotifications { .. }
-                | Kind::Epoll { .. } => {
-                    // TODO: check this
-                    return Ok(Err(Errno::Inval));
-                }
-                Kind::Buffer { .. } => {
-                    // seeking buffers probably makes sense
-                    // FIXME: implement this
-                    return Ok(Err(Errno::Inval));
-                }
-            }
-            fd_entry.inner.offset.load(Ordering::Acquire)
+            let end = WasiFs::authoritative_fd_size(&fd_entry);
+            let new_offset = if offset >= 0 {
+                end.checked_add(offset as u64).ok_or(Errno::Overflow)
+            } else {
+                end.checked_sub(offset.unsigned_abs()).ok_or(Errno::Inval)
+            };
+            let new_offset = wasi_try_ok_ok!(new_offset);
+            fd_entry.inner.offset.store(new_offset, Ordering::Release);
+            new_offset
         }
         Whence::Set => {
             let offset: u64 = wasi_try_ok_ok!(u64::try_from(offset).map_err(|_| Errno::Inval));

@@ -89,6 +89,87 @@ impl Memory {
         Ok(())
     }
 
+    pub(crate) fn supports_persistent_shared_fixed_remap(&self, store: &impl AsStoreRef) -> bool {
+        self.handle
+            .get(store.as_store_ref().objects().as_sys())
+            .supports_persistent_shared_fixed_remap()
+    }
+
+    /// Replace a page-aligned range inside this memory with a shared,
+    /// read-write file mapping at the same host address.
+    ///
+    /// # Safety
+    /// No concurrent linear-memory access or live Rust reference may overlap the range during
+    /// replacement. The backing inode must not shrink below its size validated at mapping time;
+    /// only the validated final partial page may extend beyond EOF.
+    pub unsafe fn remap_shared_file_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.handle
+                .get_mut(store.as_store_mut().objects_mut().as_sys_mut())
+                .remap_shared_file_fixed(start, len, file, file_offset)
+        }
+    }
+
+    /// Replace a page-aligned range inside this memory with a private,
+    /// copy-on-write file mapping at the same host address.
+    ///
+    /// # Safety
+    /// No concurrent linear-memory access or live Rust reference may overlap the range during
+    /// replacement, and the backing inode must not be truncated or replaced below
+    /// `file_offset + len` while accessible.
+    pub unsafe fn remap_private_file_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.handle
+                .get_mut(store.as_store_mut().objects_mut().as_sys_mut())
+                .remap_private_file_fixed(start, len, file, file_offset)
+        }
+    }
+
+    /// Replace a page-aligned range inside this memory with private,
+    /// zero-filled memory at the same host address.
+    ///
+    /// # Safety
+    /// No access or Rust reference may overlap the range during replacement.
+    pub unsafe fn remap_private_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.handle
+                .get_mut(store.as_store_mut().objects_mut().as_sys_mut())
+                .remap_private_fixed(start, len)
+        }
+    }
+
+    /// Synchronize a page-aligned memory range with its backing file.
+    pub fn msync(
+        &self,
+        store: &impl AsStoreRef,
+        start: usize,
+        len: usize,
+        flags: i32,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get(store.as_store_ref().objects().as_sys())
+            .msync(start, len, flags)
+    }
+
     pub(crate) fn from_vm_extern(store: &impl AsStoreRef, vm_extern: VMExternMemory) -> Self {
         Self {
             handle: unsafe {

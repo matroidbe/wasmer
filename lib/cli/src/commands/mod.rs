@@ -32,6 +32,7 @@ mod validate;
 #[cfg(feature = "wast")]
 mod wast;
 use itertools::Itertools;
+#[cfg(feature = "cli-signal-watcher")]
 use std::io::IsTerminal as _;
 use tokio::task::JoinHandle;
 
@@ -78,29 +79,38 @@ pub(crate) trait AsyncCliCommand: Send + Sync {
         &self,
         done: tokio::sync::oneshot::Receiver<()>,
     ) -> Option<JoinHandle<anyhow::Result<()>>> {
-        if std::io::stdin().is_terminal() {
-            return Some(tokio::task::spawn(async move {
-                tokio::select! {
-                    _ = done => {}
-
-                    _ = tokio::signal::ctrl_c() => {
-                        let term = console::Term::stdout();
-                        let _ = term.show_cursor();
-                        // https://learn.microsoft.com/en-us/cpp/c-runtime-library/signal-constants
-                        #[cfg(target_os = "windows")]
-                        std::process::exit(3);
-
-                        // POSIX compliant OSs: 128 + SIGINT (2)
-                        #[cfg(not(target_os = "windows"))]
-                        std::process::exit(130);
-                    }
-                }
-
-                Ok::<(), anyhow::Error>(())
-            }));
+        #[cfg(not(feature = "cli-signal-watcher"))]
+        {
+            let _ = done;
+            return None;
         }
 
-        None
+        #[cfg(feature = "cli-signal-watcher")]
+        {
+            if std::io::stdin().is_terminal() {
+                return Some(tokio::task::spawn(async move {
+                    tokio::select! {
+                        _ = done => {}
+
+                        _ = tokio::signal::ctrl_c() => {
+                            let term = console::Term::stdout();
+                            let _ = term.show_cursor();
+                            // https://learn.microsoft.com/en-us/cpp/c-runtime-library/signal-constants
+                            #[cfg(target_os = "windows")]
+                            std::process::exit(3);
+
+                            // POSIX compliant OSs: 128 + SIGINT (2)
+                            #[cfg(not(target_os = "windows"))]
+                            std::process::exit(130);
+                        }
+                    }
+
+                    Ok::<(), anyhow::Error>(())
+                }));
+            }
+
+            None
+        }
     }
 }
 

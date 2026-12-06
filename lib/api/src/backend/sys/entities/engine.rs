@@ -3,10 +3,111 @@
 use std::{path::Path, sync::Arc};
 
 use shared_buffer::OwnedBuffer;
-pub use wasmer_compiler::{Artifact, BaseTunables, Engine, EngineBuilder, Tunables};
-use wasmer_types::{CompilationProgressCallback, DeserializeError, Features, target::Target};
+use wasmer_compiler::{ArtifactCreate, PendingArtifact};
+pub use wasmer_compiler::{
+    Artifact, BaseTunables, CodeMemoryPolicy, Engine, EngineBuilder, Tunables,
+};
+use wasmer_types::{
+    CompilationProgressCallback, DeserializeError, Features, ModuleHash, target::Target,
+};
+use wasmer_vm::MemoryStyle;
 
 use crate::{BackendEngine, BackendModule};
+
+/// A detached module activation that still owns rollback of its exact
+/// engine-side executable-code allocation.
+///
+/// Sealed loaders can inspect the activated module and complete fallible audit
+/// work before calling [`Self::commit`]. Dropping this value rolls the
+/// allocation back, including frame and unwind registrations.
+#[doc(hidden)]
+pub struct PendingModuleActivation {
+    artifact: PendingArtifact,
+}
+
+/// The complete linear-memory allocation plan embedded in a serialized AOT
+/// artifact.
+///
+/// A sealed loader can compare this plan with its admitted module contract
+/// before executable-code ownership escapes the activation transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SerializedLinearMemoryPlan {
+    /// The module's initial memory size in WebAssembly pages.
+    pub minimum_pages: u32,
+    /// The module's declared maximum memory size in WebAssembly pages.
+    pub maximum_pages: Option<u32>,
+    /// Whether the module declares shared linear memory.
+    pub shared: bool,
+    /// The allocation strategy compiled into the artifact.
+    pub style: SerializedLinearMemoryStyle,
+}
+
+/// A stable, inspection-only description of an AOT artifact's memory style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerializedLinearMemoryStyle {
+    /// A nonmoving reservation with a fixed bound and offset guard.
+    Static {
+        /// Reserved linear-memory capacity in WebAssembly pages.
+        bound_pages: u32,
+        /// Bytes reserved after the static bound for unchecked offsets.
+        offset_guard_bytes: u64,
+    },
+    /// A growable allocation whose host base may need to move.
+    Dynamic {
+        /// Bytes reserved after the current allocation for unchecked offsets.
+        offset_guard_bytes: u64,
+    },
+}
+
+impl PendingModuleActivation {
+    fn new(artifact: PendingArtifact) -> Self {
+        Self { artifact }
+    }
+
+    /// Return the activated module hash without committing code memory.
+    pub fn module_hash(&self) -> Option<ModuleHash> {
+        self.artifact.module_hash()
+    }
+
+    /// Return every linear-memory type and allocation style embedded in this
+    /// artifact without committing its executable-code allocation.
+    pub fn linear_memory_plans(&self) -> Vec<SerializedLinearMemoryPlan> {
+        let artifact = self.artifact.artifact();
+        artifact
+            .module_info()
+            .memories
+            .values()
+            .zip(artifact.memory_styles().values())
+            .map(|(memory, style)| SerializedLinearMemoryPlan {
+                minimum_pages: memory.minimum.0,
+                maximum_pages: memory.maximum.map(|pages| pages.0),
+                shared: memory.shared,
+                style: match style {
+                    MemoryStyle::Static {
+                        bound,
+                        offset_guard_size,
+                    } => SerializedLinearMemoryStyle::Static {
+                        bound_pages: bound.0,
+                        offset_guard_bytes: *offset_guard_size,
+                    },
+                    MemoryStyle::Dynamic { offset_guard_size } => {
+                        SerializedLinearMemoryStyle::Dynamic {
+                            offset_guard_bytes: *offset_guard_size,
+                        }
+                    }
+                },
+            })
+            .collect()
+    }
+
+    /// Commit executable-code ownership and construct the public module.
+    pub fn commit(self) -> crate::Module {
+        let artifact = Arc::new(self.artifact.commit());
+        crate::Module(BackendModule::Sys(super::module::Module::from_artifact(
+            artifact,
+        )))
+    }
+}
 
 /// Get the default config for the sys Engine
 #[allow(unreachable_code)]
@@ -83,6 +184,9 @@ pub trait NativeEngineExt {
     /// Get a reference to attached Tunable of this engine
     fn tunables(&self) -> &dyn Tunables;
 
+    /// Select executable-memory ownership before the first artifact allocation.
+    fn set_code_memory_policy(&mut self, policy: CodeMemoryPolicy) -> Result<(), String>;
+
     /// Compile a module from bytes with a progress callback.
     ///
     /// The callback is invoked with progress updates during the compilation process.
@@ -120,6 +224,55 @@ pub trait NativeEngineExt {
         &self,
         file_ref: &Path,
     ) -> Result<crate::Module, DeserializeError>;
+
+    /// Load and validate a serialized WebAssembly module from an existing
+    /// memory mapping.
+    ///
+    /// This is the descriptor-bound counterpart to
+    /// [`Self::deserialize_from_mmapped_file`]: callers can verify the exact
+    /// mapping before transferring it into the checked artifact deserializer.
+    ///
+    /// # Safety
+    /// See [`Artifact::deserialize`].
+    unsafe fn deserialize_from_mmapped_buffer(
+        &self,
+        buffer: OwnedBuffer,
+    ) -> Result<crate::Module, DeserializeError>;
+
+    /// Validate a serialized universal artifact and return its embedded module
+    /// hash without allocating or publishing executable code.
+    ///
+    /// This checks the universal magic, metadata ABI, complete archived value,
+    /// and native CPU-feature requirements. The buffer is borrowed so a caller
+    /// can retain the exact verified snapshot for later lazy activation.
+    fn inspect_serialized_artifact(
+        &self,
+        buffer: &OwnedBuffer,
+    ) -> Result<ModuleHash, DeserializeError>;
+
+    /// Load and validate a descriptor-bound artifact, materialize only the
+    /// metadata needed for later instantiations, and release the archive.
+    ///
+    /// The resulting module cannot be re-serialized. This is intended for
+    /// sealed precompiled-only executors that value reclaimable steady-state
+    /// memory over artifact round-tripping.
+    ///
+    /// # Safety
+    /// See [`Artifact::deserialize_detached`].
+    unsafe fn deserialize_from_mmapped_buffer_detached(
+        &self,
+        buffer: OwnedBuffer,
+    ) -> Result<crate::Module, DeserializeError>;
+
+    /// Load and validate a detached descriptor-bound artifact while retaining
+    /// rollback ownership until the caller explicitly commits activation.
+    ///
+    /// # Safety
+    /// See [`Artifact::deserialize_detached_pending`].
+    unsafe fn deserialize_from_mmapped_buffer_detached_pending(
+        &self,
+        buffer: OwnedBuffer,
+    ) -> Result<PendingModuleActivation, DeserializeError>;
 }
 
 impl NativeEngineExt for crate::engine::Engine {
@@ -163,6 +316,13 @@ impl NativeEngineExt for crate::engine::Engine {
         }
     }
 
+    fn set_code_memory_policy(&mut self, policy: CodeMemoryPolicy) -> Result<(), String> {
+        match self.be {
+            BackendEngine::Sys(ref mut engine) => engine.set_code_memory_policy(policy),
+            _ => Err("code-memory policies require a sys engine".to_string()),
+        }
+    }
+
     fn new_module_with_progress(
         &self,
         bytes: &[u8],
@@ -195,6 +355,39 @@ impl NativeEngineExt for crate::engine::Engine {
         Ok(crate::Module(BackendModule::Sys(
             super::module::Module::from_artifact(artifact),
         )))
+    }
+
+    unsafe fn deserialize_from_mmapped_buffer(
+        &self,
+        buffer: OwnedBuffer,
+    ) -> Result<crate::Module, DeserializeError> {
+        let artifact = unsafe { Arc::new(Artifact::deserialize(self.as_sys(), buffer)?) };
+        Ok(crate::Module(BackendModule::Sys(
+            super::module::Module::from_artifact(artifact),
+        )))
+    }
+
+    fn inspect_serialized_artifact(
+        &self,
+        buffer: &OwnedBuffer,
+    ) -> Result<ModuleHash, DeserializeError> {
+        Artifact::inspect_serialized(self.as_sys(), buffer.as_ref())
+    }
+
+    unsafe fn deserialize_from_mmapped_buffer_detached(
+        &self,
+        buffer: OwnedBuffer,
+    ) -> Result<crate::Module, DeserializeError> {
+        unsafe { self.deserialize_from_mmapped_buffer_detached_pending(buffer) }
+            .map(PendingModuleActivation::commit)
+    }
+
+    unsafe fn deserialize_from_mmapped_buffer_detached_pending(
+        &self,
+        buffer: OwnedBuffer,
+    ) -> Result<PendingModuleActivation, DeserializeError> {
+        let artifact = unsafe { Artifact::deserialize_detached_pending(self.as_sys(), buffer)? };
+        Ok(PendingModuleActivation::new(artifact))
     }
 }
 

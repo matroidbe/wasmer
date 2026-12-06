@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     WasiInodes,
     fs::{InodeValFilePollGuard, InodeValFilePollGuardJoin},
-    os::epoll::{EpollFd, drain_ready_events},
+    os::epoll::{EpollFd, wait_for_ready_events},
     state::PollEventSet,
     syscalls::*,
 };
@@ -49,19 +49,7 @@ pub fn epoll_wait<M: MemorySize + 'static>(
     // We enter a controlled loop that will continuously poll and react to
     // epoll events until something of interest needs to be returned to the
     // caller or a timeout happens
-    let work = {
-        async move {
-            // Loop until some events of interest are returned
-            loop {
-                let ret = drain_ready_events(&epoll_state, maxevents);
-                if !ret.is_empty() {
-                    return Ok(ret);
-                }
-
-                epoll_state.wait().await;
-            }
-        }
-    };
+    let work = async move { Ok(wait_for_ready_events(&epoll_state, maxevents).await) };
 
     // Build the trigger using the timeout
     let trigger = {
@@ -128,6 +116,10 @@ pub fn epoll_wait<M: MemorySize + 'static>(
                     wasi_try_mem!(ret_nevents.write(&memory, M::ZERO));
                     Errno::Success
                 }
+                Err(Errno::Intr) => {
+                    tracing::trace!("epoll interrupted by signal");
+                    Errno::Intr
+                }
                 Err(err) => {
                     tracing::warn!("failed to epoll during deep sleep - {}", err);
                     err
@@ -143,14 +135,7 @@ pub fn epoll_wait<M: MemorySize + 'static>(
         return Ok(process_events(&ctx, events));
     }
 
-    // We use asyncify with a deep sleep to wait on new IO events
-    let res = __asyncify_with_deep_sleep::<M, Result<Vec<(EpollFd, EpollType)>, Errno>, _>(
-        ctx,
-        Box::pin(trigger),
-    )?;
-    if let AsyncifyAction::Finish(mut ctx, events) = res {
-        Ok(process_events(&ctx, events))
-    } else {
-        Ok(Errno::Success)
-    }
+    // Wait on new IO events while still processing signals.
+    let events = __asyncify(&mut ctx, None, Box::pin(trigger))?;
+    Ok(process_events(&ctx, events))
 }

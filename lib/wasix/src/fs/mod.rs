@@ -46,6 +46,7 @@ use wasmer_wasix_types::{
     },
 };
 
+pub(crate) use self::fd::{DirectorySyncHandle, EpollRegistrationGuard, OpenFileDescription};
 pub use self::fd::{Fd, FdInner, InodeVal, Kind};
 pub(crate) use self::inode_guard::{
     InodeValFilePollGuard, InodeValFilePollGuardJoin, InodeValFilePollGuardMode,
@@ -134,6 +135,18 @@ pub struct InodeGuard {
     // in the backing file (which may be a host file) getting closed.
     open_handles: Arc<AtomicI32>,
 }
+
+#[derive(Debug)]
+pub(crate) struct InodeHandleReservation {
+    inode: InodeGuard,
+}
+
+impl Drop for InodeHandleReservation {
+    fn drop(&mut self) {
+        self.inode.drop_one_handle();
+    }
+}
+
 impl InodeGuard {
     pub fn ino(&self) -> Inode {
         self.ino
@@ -158,6 +171,17 @@ impl InodeGuard {
     pub fn acquire_handle(&self) {
         let prev_handles = self.open_handles.fetch_add(1, Ordering::SeqCst);
         trace!(ino = %self.ino.0, new_count = %(prev_handles + 1), "acquiring handle for InodeGuard");
+    }
+
+    /// Keeps an inode's backing handle alive while a new descriptor is being
+    /// published. Call this while holding the inode lock that observed or
+    /// installed the handle so a concurrent final close cannot clear it in the
+    /// gap before `FdList` acquires the descriptor's permanent reference.
+    pub(crate) fn reserve_handle(&self) -> InodeHandleReservation {
+        self.acquire_handle();
+        InodeHandleReservation {
+            inode: self.clone(),
+        }
     }
 
     pub fn drop_one_handle(&self) {
@@ -516,6 +540,13 @@ impl FileSystem for WasiFsRoot {
         self.root.remove_file(path)
     }
 
+    fn open_dir(
+        &self,
+        path: &Path,
+    ) -> virtual_fs::Result<Box<dyn virtual_fs::VirtualDirectory + Send + Sync>> {
+        self.root.open_dir(path)
+    }
+
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.root.new_open_options()
     }
@@ -545,6 +576,12 @@ pub struct WasiFs {
     pub(crate) init_preopens: Vec<PreopenedDir>,
     // The virtual file system preopens when this was initialized
     pub(crate) init_vfs_preopens: Vec<String>,
+}
+
+enum SyncTarget {
+    File(Arc<RwLock<Box<dyn VirtualFile + Send + Sync>>>),
+    Directory(DirectorySyncHandle),
+    Buffer,
 }
 
 impl WasiFs {
@@ -674,10 +711,16 @@ impl WasiFs {
             }
         });
 
-        if let Ok(mut map) = self.fd_map.write() {
-            for fd in &to_close {
-                map.remove(*fd);
-            }
+        let removed = if let Ok(mut map) = self.fd_map.write() {
+            to_close
+                .iter()
+                .filter_map(|fd| map.remove_deferred(*fd))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for fd in removed {
+            fd.release_descriptor();
         }
     }
 
@@ -700,8 +743,13 @@ impl WasiFs {
             }
         });
 
-        if let Ok(mut map) = self.fd_map.write() {
-            map.clear();
+        let removed = if let Ok(mut map) = self.fd_map.write() {
+            map.drain_deferred()
+        } else {
+            Vec::new()
+        };
+        for fd in removed {
+            fd.release_descriptor();
         }
     }
 
@@ -1134,6 +1182,69 @@ impl WasiFs {
             // loading inodes as necessary
             'symlink_resolution: while symlink_count < MAX_SYMLINKS {
                 let processing_cur_inode = cur_inode.clone();
+                let component_name = component.as_os_str().to_string_lossy();
+
+                // The common path is walking directories already cached in the
+                // WASIX inode tree. Keep those lookups on shared locks and only
+                // fall through to the write-locked lazy-load path on misses.
+                {
+                    let guard = processing_cur_inode.read();
+                    match guard.deref() {
+                        Kind::Dir {
+                            entries,
+                            path,
+                            parent,
+                            ..
+                        } => {
+                            match component_name.borrow() {
+                                ".." => {
+                                    if let Some(p) = parent.upgrade() {
+                                        cur_inode = p;
+                                        continue 'path_iter;
+                                    } else {
+                                        return Err(Errno::Access);
+                                    }
+                                }
+                                "." => continue 'path_iter,
+                                _ => (),
+                            }
+
+                            if let Some(entry) = entries.get(component_name.as_ref()) {
+                                cur_inode = entry.clone();
+                                break 'symlink_resolution;
+                            }
+
+                            let file = {
+                                let mut cd = path.clone();
+                                cd.push(component);
+                                cd
+                            };
+                            if self.ephemeral_symlink_at(&file).is_none()
+                                && self.root_fs.symlink_metadata(&file).is_err()
+                            {
+                                return Err(Errno::Noent);
+                            }
+                        }
+                        Kind::Root { entries } => {
+                            match component {
+                                Component::ParentDir | Component::CurDir => continue 'path_iter,
+                                _ => {}
+                            }
+
+                            if let Some(entry) = entries.get(component_name.as_ref()) {
+                                cur_inode = entry.clone();
+                                break 'symlink_resolution;
+                            } else if let Some(root) = entries.get(&"/".to_string()) {
+                                cur_inode = root.clone();
+                                continue 'symlink_resolution;
+                            } else {
+                                return Err(Errno::Notcapable);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 let mut guard = processing_cur_inode.write();
                 match guard.deref_mut() {
                     Kind::Buffer { .. } => unimplemented!("state::get_inode_at_path for buffers"),
@@ -1170,6 +1281,7 @@ impl WasiFs {
                             // we want to insert newly opened dirs and files, but not transient symlinks
                             // TODO: explain why (think about this deeply when well rested)
                             let should_insert;
+                            let stat;
 
                             let kind = if let Some((base_po_dir, path_to_symlink, relative_path)) =
                                 self.ephemeral_symlink_at(&file)
@@ -1179,6 +1291,7 @@ impl WasiFs {
                                 should_insert = false;
                                 loop_for_symlink = true;
                                 symlink_count += 1;
+                                stat = Filestat::default();
                                 Kind::Symlink {
                                     base_po_dir,
                                     path_to_symlink,
@@ -1191,6 +1304,16 @@ impl WasiFs {
                                     .ok()
                                     .ok_or(Errno::Noent)?;
                                 let file_type = metadata.file_type();
+                                stat = Filestat {
+                                    st_filetype: virtual_file_type_to_wasi_file_type(
+                                        file_type.clone(),
+                                    ),
+                                    st_size: metadata.len(),
+                                    st_ctim: metadata.created(),
+                                    st_mtim: metadata.modified(),
+                                    st_atim: metadata.accessed(),
+                                    ..Filestat::default()
+                                };
                                 if file_type.is_dir() {
                                     should_insert = true;
                                     // load DIR
@@ -1286,12 +1409,13 @@ impl WasiFs {
                             };
                             drop(guard);
 
-                            let new_inode = self.create_inode(
+                            let new_inode = self.create_inode_with_stat(
                                 inodes,
                                 kind,
                                 false,
-                                file.to_string_lossy().to_string(),
-                            )?;
+                                file.to_string_lossy().to_string().into(),
+                                stat,
+                            );
                             if should_insert {
                                 let mut guard = processing_cur_inode.write();
                                 if let Kind::Dir { entries, .. } = guard.deref_mut() {
@@ -1532,6 +1656,8 @@ impl WasiFs {
                     rights_inheriting: ALL_RIGHTS,
                     flags: Fdflags::empty(),
                     offset: Arc::new(AtomicU64::new(0)),
+                    ofd: OpenFileDescription::new(),
+                    readdir_cache: Default::default(),
                     fd_flags: Fdflagsext::empty(),
                 },
                 open_flags: 0,
@@ -1556,9 +1682,32 @@ impl WasiFs {
             .map(|a| a.inode.clone())
     }
 
+    /// Return the current backing-file length and refresh the inode cache.
+    /// Host-mounted files can be extended by another WASIX process, so the
+    /// per-inode snapshot is not authoritative for SEEK_END or filestat.
+    pub(crate) fn authoritative_fd_size(fd: &Fd) -> u64 {
+        let handle = {
+            let guard = fd.inode.read();
+            match guard.deref() {
+                Kind::File {
+                    handle: Some(handle),
+                    ..
+                } => Some(handle.clone()),
+                _ => None,
+            }
+        };
+        let Some(handle) = handle else {
+            return fd.inode.stat.read().unwrap().st_size;
+        };
+        let size = handle.read().unwrap().size();
+        fd.inode.stat.write().unwrap().st_size = size;
+        size
+    }
+
     pub fn filestat_fd(&self, fd: WasiFd) -> Result<Filestat, Errno> {
-        let inode = self.get_fd_inode(fd)?;
-        let guard = inode.stat.read().unwrap();
+        let fd = self.get_fd(fd)?;
+        Self::authoritative_fd_size(&fd);
+        let guard = fd.inode.stat.read().unwrap();
         Ok(*guard.deref())
     }
 
@@ -1650,6 +1799,24 @@ impl WasiFs {
         }
     }
 
+    fn sync_target(fd: &Fd) -> Result<SyncTarget, Errno> {
+        let guard = fd.inode.read();
+        match guard.deref() {
+            Kind::File {
+                handle: Some(file), ..
+            } => Ok(SyncTarget::File(file.clone())),
+            Kind::Dir { .. } => fd
+                .inner
+                .ofd
+                .directory_sync()
+                .ok_or(Errno::Notsup)?
+                .map(SyncTarget::Directory),
+            Kind::Root { .. } => Err(Errno::Notsup),
+            Kind::Buffer { .. } => Ok(SyncTarget::Buffer),
+            _ => Err(Errno::Io),
+        }
+    }
+
     #[allow(clippy::await_holding_lock)]
     pub async fn flush(&self, fd: WasiFd) -> Result<(), Errno> {
         match fd {
@@ -1700,6 +1867,108 @@ impl WasiFs {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    pub async fn sync(&self, fd: WasiFd, sync_metadata: bool) -> Result<(), Errno> {
+        match fd {
+            __WASI_STDIN_FILENO => (),
+            __WASI_STDOUT_FILENO => {
+                let mut file =
+                    WasiInodes::stdout_mut(&self.fd_map).map_err(fs_error_into_wasi_err)?;
+                if sync_metadata {
+                    file.sync_all_to_disk().await.map_err(map_io_err)?;
+                } else {
+                    file.sync_data_to_disk().await.map_err(map_io_err)?;
+                }
+            }
+            __WASI_STDERR_FILENO => {
+                let mut file =
+                    WasiInodes::stderr_mut(&self.fd_map).map_err(fs_error_into_wasi_err)?;
+                if sync_metadata {
+                    file.sync_all_to_disk().await.map_err(map_io_err)?;
+                } else {
+                    file.sync_data_to_disk().await.map_err(map_io_err)?;
+                }
+            }
+            _ => {
+                let fd = self.get_fd(fd)?;
+                let required_right = if sync_metadata {
+                    Rights::FD_SYNC
+                } else {
+                    Rights::FD_DATASYNC
+                };
+                if !fd.inner.rights.contains(required_right) {
+                    return Err(Errno::Access);
+                }
+
+                let target = Self::sync_target(&fd)?;
+                drop(fd);
+
+                match target {
+                    SyncTarget::File(file) => {
+                        let mut file = file.write().unwrap();
+                        if sync_metadata {
+                            file.sync_all_to_disk().await.map_err(map_io_err)?;
+                        } else {
+                            file.sync_data_to_disk().await.map_err(map_io_err)?;
+                        }
+                    }
+                    // A directory's entries are metadata, so fd_datasync must
+                    // use the same full durability barrier as fd_sync.
+                    SyncTarget::Directory(directory) => {
+                        directory.sync_all_to_disk().await.map_err(map_io_err)?;
+                    }
+                    SyncTarget::Buffer => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync_blocking(&self, fd: WasiFd, sync_metadata: bool) -> Result<Option<()>, Errno> {
+        match fd {
+            __WASI_STDIN_FILENO | __WASI_STDOUT_FILENO | __WASI_STDERR_FILENO => Ok(None),
+            _ => {
+                let fd = self.get_fd(fd)?;
+                let required_right = if sync_metadata {
+                    Rights::FD_SYNC
+                } else {
+                    Rights::FD_DATASYNC
+                };
+                if !fd.inner.rights.contains(required_right) {
+                    return Err(Errno::Access);
+                }
+
+                let target = Self::sync_target(&fd)?;
+                drop(fd);
+
+                match target {
+                    SyncTarget::File(file) => {
+                        let mut file = file.write().unwrap();
+                        if sync_metadata {
+                            if !file.has_blocking_sync_all_to_disk() {
+                                return Ok(None);
+                            }
+                            file.sync_all_to_disk_blocking().map_err(map_io_err)?;
+                        } else {
+                            if !file.has_blocking_sync_data_to_disk() {
+                                return Ok(None);
+                            }
+                            file.sync_data_to_disk_blocking().map_err(map_io_err)?;
+                        }
+                    }
+                    SyncTarget::Directory(directory) => {
+                        if !directory.has_blocking_sync_all_to_disk() {
+                            return Ok(None);
+                        }
+                        directory.sync_all_to_disk_blocking().map_err(map_io_err)?;
+                    }
+                    SyncTarget::Buffer => {}
+                }
+                Ok(Some(()))
+            }
+        }
     }
 
     /// Creates an inode and inserts it given a Kind and some extra data
@@ -1841,6 +2110,21 @@ impl WasiFs {
         idx: Option<WasiFd>,
         exclusive: bool,
     ) -> Result<WasiFd, Errno> {
+        let directory_sync: Option<Result<DirectorySyncHandle, Errno>> =
+            if rights.contains(Rights::FD_SYNC) || rights.contains(Rights::FD_DATASYNC) {
+                let guard = inode.read();
+                match guard.deref() {
+                    Kind::Dir { path, .. } => Some(
+                        self.root_fs
+                            .open_dir(path)
+                            .map(Arc::from)
+                            .map_err(fs_error_into_wasi_err),
+                    ),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         let is_stdio = matches!(
             idx,
             Some(__WASI_STDIN_FILENO) | Some(__WASI_STDOUT_FILENO) | Some(__WASI_STDERR_FILENO)
@@ -1851,6 +2135,8 @@ impl WasiFs {
                 rights_inheriting,
                 flags: fs_flags,
                 offset: Arc::new(AtomicU64::new(0)),
+                ofd: OpenFileDescription::new_with_directory_sync(directory_sync),
+                readdir_cache: Default::default(),
                 fd_flags,
             },
             open_flags,
@@ -1858,17 +2144,20 @@ impl WasiFs {
             is_stdio,
         };
 
-        let mut guard = self.fd_map.write().unwrap();
-
         match idx {
             Some(idx) => {
-                if guard.insert(exclusive, idx, fd) {
-                    Ok(idx)
-                } else {
-                    Err(Errno::Exist)
+                let displaced = {
+                    let mut guard = self.fd_map.write().unwrap();
+                    guard
+                        .insert_deferred(exclusive, idx, fd)
+                        .map_err(|_| Errno::Exist)?
+                };
+                if let Some(displaced) = displaced {
+                    displaced.release_descriptor();
                 }
+                Ok(idx)
             }
-            None => Ok(guard.insert_first_free(fd)),
+            None => Ok(self.fd_map.write().unwrap().insert_first_free(fd)),
         }
     }
 
@@ -1890,6 +2179,8 @@ impl WasiFs {
                     rights_inheriting: fd.inner.rights_inheriting,
                     flags: fd.inner.flags,
                     offset: fd.inner.offset.clone(),
+                    ofd: fd.inner.ofd.clone(),
+                    readdir_cache: fd.inner.readdir_cache.clone(),
                     fd_flags: match cloexec {
                         None => fd.inner.fd_flags,
                         Some(cloexec) => {
@@ -2201,23 +2492,30 @@ impl WasiFs {
                 kind: RwLock::new(kind),
             })
         };
-        self.fd_map.write().unwrap().insert(
-            false,
-            raw_fd,
-            Fd {
-                inner: FdInner {
-                    rights,
-                    rights_inheriting: Rights::empty(),
-                    flags: fd_flags,
-                    offset: Arc::new(AtomicU64::new(0)),
-                    fd_flags: Fdflagsext::empty(),
-                },
-                // since we're not calling open on this, we don't need open flags
-                open_flags: 0,
-                inode,
-                is_stdio: true,
+        let new_fd = Fd {
+            inner: FdInner {
+                rights,
+                rights_inheriting: Rights::empty(),
+                flags: fd_flags,
+                offset: Arc::new(AtomicU64::new(0)),
+                ofd: OpenFileDescription::new(),
+                readdir_cache: Default::default(),
+                fd_flags: Fdflagsext::empty(),
             },
-        );
+            // since we're not calling open on this, we don't need open flags
+            open_flags: 0,
+            inode,
+            is_stdio: true,
+        };
+        let displaced = self
+            .fd_map
+            .write()
+            .unwrap()
+            .insert_deferred(false, raw_fd, new_fd)
+            .expect("non-exclusive stdio insertion cannot fail");
+        if let Some(displaced) = displaced {
+            displaced.release_descriptor();
+        }
     }
 
     pub fn get_stat_for_kind(&self, kind: &Kind) -> Result<Filestat, Errno> {
@@ -2291,23 +2589,22 @@ impl WasiFs {
 
     /// Closes an open FD, handling all details such as FD being preopen
     pub(crate) fn close_fd(&self, fd: WasiFd) -> Result<(), Errno> {
-        let mut fd_map = self.fd_map.write().unwrap();
-
-        let pfd = fd_map.remove(fd).ok_or(Errno::Badf);
-        match pfd {
-            Ok(fd_ref) => {
-                let inode = fd_ref.inode.ino().as_u64();
-                let ref_cnt = fd_ref.inode.ref_cnt();
-                if ref_cnt == 1 {
-                    trace!(%fd, %inode, %ref_cnt, "closing file descriptor");
-                } else {
-                    trace!(%fd, %inode, %ref_cnt, "weakening file descriptor");
-                }
-            }
-            Err(err) => {
-                trace!(%fd, "closing file descriptor failed - {}", err);
-            }
+        let fd_ref = self
+            .fd_map
+            .write()
+            .unwrap()
+            .remove_deferred(fd)
+            .ok_or(Errno::Badf)?;
+        let inode = fd_ref.inode.ino().as_u64();
+        let ref_cnt = fd_ref.inode.ref_cnt();
+        if ref_cnt == 1 {
+            trace!(%fd, %inode, %ref_cnt, "closing file descriptor");
+        } else {
+            trace!(%fd, %inode, %ref_cnt, "weakening file descriptor");
         }
+        // Finalization may acquire OFD, epoll, socket, and selector locks. The
+        // fd-map write guard above is deliberately gone before this call.
+        fd_ref.release_descriptor();
         Ok(())
     }
 }
@@ -2461,6 +2758,7 @@ pub fn fs_error_into_wasi_err(fs_error: FsError) -> Errno {
 mod tests {
     use super::*;
     use once_cell::sync::OnceCell;
+    #[cfg(feature = "host-fs")]
     use tempfile::tempdir;
     use virtual_fs::{RootFileSystemBuilder, TmpFileSystem};
     use wasmer::Engine;
@@ -2554,6 +2852,243 @@ mod tests {
             wasi_fs.relative_path_to_absolute("file.txt".to_string()),
             "/home/user/file.txt"
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "host-fs"))]
+    #[tokio::test]
+    async fn host_directory_sync_uses_open_file_description_after_rename() {
+        let root_dir = tempdir().unwrap();
+        let original = root_dir.path().join("original");
+        let renamed = root_dir.path().join("renamed");
+        std::fs::create_dir(&original).unwrap();
+
+        let host_fs = virtual_fs::host_fs::FileSystem::new(
+            tokio::runtime::Handle::current(),
+            root_dir.path(),
+        )
+        .unwrap();
+        let inodes = WasiInodes::new();
+        let fs_backing = WasiFsRoot::from_filesystem(Arc::new(host_fs));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        let inode = wasi_fs
+            .create_inode(
+                &inodes,
+                Kind::Dir {
+                    parent: wasi_fs.root_inode.downgrade(),
+                    path: PathBuf::from("/original"),
+                    entries: HashMap::new(),
+                },
+                false,
+                "original".to_string(),
+            )
+            .unwrap();
+        let rights = Rights::FD_SYNC | Rights::FD_DATASYNC;
+        let fd = wasi_fs
+            .create_fd(
+                rights,
+                Rights::empty(),
+                Fdflags::empty(),
+                Fdflagsext::empty(),
+                0,
+                inode,
+            )
+            .unwrap();
+        let duplicate = wasi_fs.clone_fd(fd).unwrap();
+
+        std::fs::rename(&original, &renamed).unwrap();
+        assert!(!original.exists());
+        wasi_fs.close_fd(fd).unwrap();
+
+        assert_eq!(wasi_fs.sync_blocking(duplicate, true), Ok(Some(())));
+        assert_eq!(wasi_fs.sync_blocking(duplicate, false), Ok(Some(())));
+        assert_eq!(wasi_fs.sync(duplicate, true).await, Ok(()));
+    }
+
+    #[cfg(feature = "host-fs")]
+    #[tokio::test]
+    async fn host_file_size_refresh_observes_another_process_extension() {
+        let root_dir = tempdir().unwrap();
+        let relation = root_dir.path().join("relation");
+        std::fs::write(&relation, b"old").unwrap();
+
+        let host_fs = virtual_fs::host_fs::FileSystem::new(
+            tokio::runtime::Handle::current(),
+            root_dir.path(),
+        )
+        .unwrap();
+        let inodes = WasiInodes::new();
+        let fs_backing = WasiFsRoot::from_filesystem(Arc::new(host_fs));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        let handle = wasi_fs
+            .root_fs
+            .new_open_options()
+            .read(true)
+            .write(true)
+            .open(Path::new("/relation"))
+            .unwrap();
+        let inode = wasi_fs
+            .create_inode(
+                &inodes,
+                Kind::File {
+                    handle: Some(Arc::new(RwLock::new(handle))),
+                    path: PathBuf::from("/relation"),
+                    fd: None,
+                },
+                false,
+                "relation".to_string(),
+            )
+            .unwrap();
+        let fd = wasi_fs
+            .create_fd(
+                Rights::FD_FILESTAT_GET | Rights::FD_SEEK,
+                Rights::empty(),
+                Fdflags::empty(),
+                Fdflagsext::empty(),
+                0,
+                inode,
+            )
+            .unwrap();
+        let fd_entry = wasi_fs.get_fd(fd).unwrap();
+        assert_eq!(fd_entry.inode.stat.read().unwrap().st_size, 3);
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&relation)
+            .unwrap()
+            .set_len(8192)
+            .unwrap();
+        assert_eq!(fd_entry.inode.stat.read().unwrap().st_size, 3);
+        assert_eq!(WasiFs::authoritative_fd_size(&fd_entry), 8192);
+        assert_eq!(wasi_fs.filestat_fd(fd).unwrap().st_size, 8192);
+    }
+
+    #[cfg(feature = "host-fs")]
+    #[tokio::test]
+    async fn open_handle_reservation_bridges_final_close_to_fd_publication() {
+        let root_dir = tempdir().unwrap();
+        std::fs::write(root_dir.path().join("relation"), b"data").unwrap();
+
+        let host_fs = virtual_fs::host_fs::FileSystem::new(
+            tokio::runtime::Handle::current(),
+            root_dir.path(),
+        )
+        .unwrap();
+        let inodes = WasiInodes::new();
+        let fs_backing = WasiFsRoot::from_filesystem(Arc::new(host_fs));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        let handle = wasi_fs
+            .root_fs
+            .new_open_options()
+            .read(true)
+            .write(true)
+            .open(Path::new("/relation"))
+            .unwrap();
+        let inode = wasi_fs
+            .create_inode(
+                &inodes,
+                Kind::File {
+                    handle: Some(Arc::new(RwLock::new(handle))),
+                    path: PathBuf::from("/relation"),
+                    fd: None,
+                },
+                false,
+                "relation".to_string(),
+            )
+            .unwrap();
+        let rights = Rights::FD_READ | Rights::FD_WRITE;
+        let first = wasi_fs
+            .create_fd(
+                rights,
+                Rights::empty(),
+                Fdflags::empty(),
+                Fdflagsext::empty(),
+                0,
+                inode.clone(),
+            )
+            .unwrap();
+
+        let reservation = {
+            let guard = inode.read();
+            assert!(matches!(
+                guard.deref(),
+                Kind::File {
+                    handle: Some(_),
+                    ..
+                }
+            ));
+            inode.reserve_handle()
+        };
+        wasi_fs.close_fd(first).unwrap();
+        assert_eq!(inode.handle_count(), 1);
+        assert!(matches!(
+            inode.read().deref(),
+            Kind::File {
+                handle: Some(_),
+                ..
+            }
+        ));
+
+        let second = wasi_fs
+            .create_fd(
+                rights,
+                Rights::empty(),
+                Fdflags::empty(),
+                Fdflagsext::empty(),
+                0,
+                inode.clone(),
+            )
+            .unwrap();
+        drop(reservation);
+        assert_eq!(inode.handle_count(), 1);
+        assert!(matches!(
+            inode.read().deref(),
+            Kind::File {
+                handle: Some(_),
+                ..
+            }
+        ));
+
+        wasi_fs.close_fd(second).unwrap();
+        assert_eq!(inode.handle_count(), 0);
+        assert!(matches!(
+            inode.read().deref(),
+            Kind::File { handle: None, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_directory_sync_fails_closed() {
+        let inodes = WasiInodes::new();
+        let tmp = TmpFileSystem::new();
+        tmp.create_dir(Path::new("/directory")).unwrap();
+        let fs_backing = WasiFsRoot::from_filesystem(Arc::new(tmp));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        let inode = wasi_fs
+            .create_inode(
+                &inodes,
+                Kind::Dir {
+                    parent: wasi_fs.root_inode.downgrade(),
+                    path: PathBuf::from("/directory"),
+                    entries: HashMap::new(),
+                },
+                false,
+                "directory".to_string(),
+            )
+            .unwrap();
+        let rights = Rights::FD_SYNC | Rights::FD_DATASYNC;
+        let fd = wasi_fs
+            .create_fd(
+                rights,
+                Rights::empty(),
+                Fdflags::empty(),
+                Fdflagsext::empty(),
+                0,
+                inode,
+            )
+            .unwrap();
+
+        assert_eq!(wasi_fs.sync_blocking(fd, true), Err(Errno::Notsup));
+        assert_eq!(wasi_fs.sync(fd, false).await, Err(Errno::Notsup));
     }
 
     #[cfg(feature = "host-fs")]

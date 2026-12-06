@@ -17,7 +17,7 @@ use crate::{
     utils::{get_wasi_version, get_wasi_versions, store::restore_store_snapshot},
 };
 
-use super::Linker;
+use super::{Linker, PreinitializedMemoryImageMode};
 
 /// The default stack size for WASIX - the number itself is the default that compilers
 /// have used in the past when compiling WASM apps.
@@ -46,12 +46,17 @@ impl WasiFunctionEnv {
         spawn_type: SpawnMemoryTypeOrStore,
         update_layout: bool,
         call_initialize: bool,
-        parent_linker_and_ctx: Option<(Linker, &mut FunctionEnvMut<WasiEnv>)>,
+        preinitialized_memory_image: Option<PreinitializedMemoryImageMode>,
+        parent_linker_and_ctx: Option<(Linker, &mut FunctionEnvMut<'_, WasiEnv>)>,
     ) -> Result<(Self, Store), WasiThreadError> {
         // Create a new store and put the memory object in it
         // (but only if it has imported memory)
-        let (memory, store): (Option<wasmer::Memory>, Option<wasmer::Store>) = match spawn_type {
-            SpawnMemoryTypeOrStore::New => (None, None),
+        let (memory, store, fresh_zeroed_memory): (
+            Option<wasmer::Memory>,
+            Option<wasmer::Store>,
+            bool,
+        ) = match spawn_type {
+            SpawnMemoryTypeOrStore::New => (None, None, true),
             SpawnMemoryTypeOrStore::Type(mut ty) => {
                 ty.shared = true;
 
@@ -61,7 +66,7 @@ impl WasiFunctionEnv {
                 // browser otherwise creation will fail.
                 let _ = ty.maximum.get_or_insert(wasmer_types::Pages::max_value());
 
-                let mem = Memory::new(&mut store, ty).map_err(|err| {
+                let mem = { Memory::new(&mut store, ty) }.map_err(|err| {
                     tracing::error!(
                         error = &err as &dyn std::error::Error,
                         memory_type=?ty,
@@ -69,27 +74,36 @@ impl WasiFunctionEnv {
                     );
                     WasiThreadError::MemoryCreateFailed(err)
                 })?;
-                (Some(mem), Some(store))
+                (Some(mem), Some(store), true)
             }
-            SpawnMemoryTypeOrStore::StoreAndMemory(s, m) => (m, Some(s)),
+            SpawnMemoryTypeOrStore::StoreAndMemory(s, m) => (m, Some(s), false),
         };
 
-        let mut store = store.unwrap_or_else(|| env.runtime().new_store());
+        let mut store = match store {
+            Some(store) => store,
+            None => env.runtime().new_store(),
+        };
 
-        let (_, ctx) = env.instantiate(
-            module,
-            &mut store,
-            memory,
-            update_layout,
-            call_initialize,
-            parent_linker_and_ctx,
-        )?;
+        let (_, ctx) = {
+            env.instantiate(
+                module,
+                &mut store,
+                memory,
+                update_layout,
+                call_initialize,
+                preinitialized_memory_image,
+                fresh_zeroed_memory,
+                parent_linker_and_ctx,
+            )
+        }?;
 
         // FIXME: shouldn't this happen _before_ instantiating, so the startup code in the instance
         // has access to the globals?
         // Set all the globals
         if let Some(snapshot) = store_snapshot {
-            restore_store_snapshot(&mut store, &snapshot);
+            restore_store_snapshot(&mut store, &snapshot).map_err(|err| {
+                WasiThreadError::InitFailed(std::sync::Arc::new(anyhow::Error::new(err)))
+            })?;
         }
 
         Ok((ctx, store))

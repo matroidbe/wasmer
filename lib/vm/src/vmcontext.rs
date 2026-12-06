@@ -11,7 +11,7 @@ use crate::instance::Instance;
 use crate::memory::VMMemory;
 use crate::store::InternalStoreHandle;
 use crate::trap::{Trap, TrapCode};
-use crate::{VMBuiltinFunctionIndex, VMFunction};
+use crate::{VMBuiltinFunctionIndex, VMFuncRef, VMFunction};
 use std::convert::TryFrom;
 use std::hash::{Hash, Hasher};
 use std::ptr::{self, NonNull};
@@ -461,6 +461,13 @@ pub struct VMTableDefinition {
 
     /// The current number of elements in the table.
     pub current_elements: u32,
+
+    /// Pointer to caller-checked function records for `funcref` tables.
+    ///
+    /// This is null for non-`funcref` tables. For `funcref` tables it mirrors
+    /// `base` element-for-element and lets compiled indirect calls load the
+    /// callable record directly while table operations keep the shadow in sync.
+    pub anyfuncs: *mut VMCallerCheckedAnyfunc,
 }
 
 #[cfg(test)]
@@ -486,6 +493,10 @@ mod test_vmtable_definition {
         assert_eq!(
             offset_of!(VMTableDefinition, current_elements),
             usize::from(offsets.vmtable_definition_current_elements())
+        );
+        assert_eq!(
+            offset_of!(VMTableDefinition, anyfuncs),
+            usize::from(offsets.vmtable_definition_anyfuncs())
         );
     }
 }
@@ -614,6 +625,14 @@ impl VMCallerCheckedAnyfunc {
                 host_env: ptr::null_mut(),
             },
             call_trampoline: null_call_trampoline,
+        }
+    }
+
+    /// Construct a caller-checked function record from a function reference.
+    pub fn from_funcref(funcref: Option<VMFuncRef>) -> Self {
+        match funcref {
+            Some(funcref) => unsafe { *funcref.0.as_ptr() },
+            None => Self::null(),
         }
     }
 }

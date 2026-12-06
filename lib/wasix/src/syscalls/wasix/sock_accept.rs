@@ -26,19 +26,18 @@ pub fn sock_accept<M: MemorySize>(
 
     ctx = wasi_try_ok!(maybe_snapshot::<M>(ctx)?);
 
-    let env = ctx.data();
-    let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-
     let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
 
     let (fd, _, _) = wasi_try_ok!(sock_accept_internal(
-        env,
+        &mut ctx,
         sock,
         fd_flags,
         nonblocking,
         None
     )?);
 
+    let env = ctx.data();
+    let memory = unsafe { env.memory_view(&ctx) };
     wasi_try_mem_ok!(ro_fd.write(&memory, fd));
 
     Ok(Errno::Success)
@@ -67,13 +66,10 @@ pub fn sock_accept_v2<M: MemorySize>(
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
 
-    let env = ctx.data();
-    let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-
     let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
 
     let (fd, local_addr, peer_addr) = wasi_try_ok!(sock_accept_internal(
-        env,
+        &mut ctx,
         sock,
         fd_flags,
         nonblocking,
@@ -98,7 +94,7 @@ pub fn sock_accept_v2<M: MemorySize>(
     }
 
     let env = ctx.data();
-    let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
+    let memory = unsafe { env.memory_view(&ctx) };
     wasi_try_mem_ok!(ro_fd.write(&memory, fd));
     wasi_try_ok!(crate::net::write_ip_port(
         &memory,
@@ -111,37 +107,46 @@ pub fn sock_accept_v2<M: MemorySize>(
 }
 
 pub(crate) fn sock_accept_internal(
-    env: &WasiEnv,
+    ctx: &mut FunctionEnvMut<'_, WasiEnv>,
     sock: WasiFd,
     mut fd_flags: Fdflags,
     mut nonblocking: bool,
     with_fd: Option<WasiFd>,
 ) -> Result<Result<(WasiFd, SocketAddr, SocketAddr), Errno>, WasiError> {
-    let state = env.state();
-    let inodes = &state.inodes;
+    let tasks = ctx.data().tasks().clone();
+    let accept = {
+        let fd_entry = wasi_try_ok_ok!(ctx.data().state.fs.get_fd(sock));
+        if !fd_entry.inner.rights.contains(Rights::SOCK_ACCEPT) {
+            return Ok(Err(Errno::Access));
+        }
 
-    let tasks = env.tasks().clone();
-    let (child, local_addr, peer_addr, fd_flags) = wasi_try_ok_ok!(__sock_asyncify(
-        env,
-        sock,
-        Rights::SOCK_ACCEPT,
-        move |socket, fd| async move {
-            if fd.inner.flags.contains(Fdflags::NONBLOCK) {
-                fd_flags.set(Fdflags::NONBLOCK, true);
-                nonblocking = true;
+        let inode = fd_entry.inode.clone();
+        let mut guard = inode.write();
+        match guard.deref_mut() {
+            Kind::Socket { socket } => {
+                let socket = socket.clone();
+                drop(guard);
+
+                async move {
+                    if fd_entry.inner.flags.contains(Fdflags::NONBLOCK) {
+                        fd_flags.set(Fdflags::NONBLOCK, true);
+                        nonblocking = true;
+                    }
+                    let timeout = socket.opt_time(TimeType::AcceptTimeout).ok().flatten();
+                    let local_addr = socket.addr_local()?;
+                    socket
+                        .accept(tasks.deref(), nonblocking, timeout)
+                        .await
+                        .map(|a| (a.0, local_addr, a.1, fd_flags))
+                }
             }
-            let timeout = socket
-                .opt_time(TimeType::AcceptTimeout)
-                .ok()
-                .flatten()
-                .unwrap_or(Duration::from_secs(30));
-            let local_addr = socket.addr_local()?;
-            socket
-                .accept(tasks.deref(), nonblocking, Some(timeout))
-                .await
-                .map(|a| (a.0, local_addr, a.1, fd_flags))
-        },
-    ));
+            _ => return Ok(Err(Errno::Notsock)),
+        }
+    };
+    let (child, local_addr, peer_addr, fd_flags) = wasi_try_ok_ok!(__asyncify(ctx, None, accept)?);
+
+    let state = ctx.data().state();
+    let inodes = &state.inodes;
 
     let kind = Kind::Socket {
         socket: InodeSocket::new(InodeSocketKind::TcpStream {
@@ -153,11 +158,6 @@ pub(crate) fn sock_accept_internal(
     let inode = state
         .fs
         .create_inode_with_default_stat(inodes, kind, false, "socket".into());
-
-    let mut new_flags = Fdflags::empty();
-    if fd_flags.contains(Fdflags::NONBLOCK) {
-        new_flags.set(Fdflags::NONBLOCK, true);
-    }
 
     let mut new_flags = Fdflags::empty();
     if fd_flags.contains(Fdflags::NONBLOCK) {

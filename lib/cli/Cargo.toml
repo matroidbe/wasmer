@@ -34,7 +34,8 @@ default = [
 	"wast",
 	"journal",
 	"wasmer-artifact-create",
-	"static-artifact-create"
+	"static-artifact-create",
+	"cli-signal-watcher"
 ]
 
 # # Tun-tap client for connecting to Wasmer Edge VPNs
@@ -49,7 +50,8 @@ default = [
 journal = ["wasmer-wasix/journal"]
 backend = []
 coredump = ["wasm-coredump-builder"]
-sys = ["compiler", "dep:wasmer-vm"]
+native-runtime = ["dep:wasmer-vm", "wasmer/sys"]
+sys = ["compiler", "native-runtime"]
 v8 = ["backend", "wasmer/v8"]
 wast = ["wasmer-wast"]
 host-net = ["virtual-net/host-net"]
@@ -92,10 +94,18 @@ disable-all-logging = [
 	"wasmer-wasix/disable-all-logging",
 	"log/release_max_level_off",
 ]
-headless = ["dep:wasmer-vm", "wasmer/sys"]
-headless-minimal = ["headless", "disable-all-logging"]
+headless = ["native-runtime"]
+headless-minimal = [
+	"headless",
+	"disable-all-logging",
+	"oliphaunt-wasix-postmaster-executor/memory-profile-core",
+]
 telemetry = []
 napi-v8 = ["dep:wasmer-napi"]
+# Preserve the interactive full CLI's historical Ctrl+C exit watcher without
+# pulling Tokio's process-global signal machinery into the compiler-free
+# headless carrier.
+cli-signal-watcher = ["tokio/signal"]
 
 # Optional
 enable-serde = [
@@ -134,6 +144,9 @@ wasmer-types = { version = "=7.2.0-alpha.2", path = "../types", features = [
 	"detect-wasm-features",
 ] }
 wasmer-napi = { version = "0.702.0-alpha.2", path = "../napi", optional = true }
+oliphaunt-wasix-postmaster-executor = { version = "=7.2.0-alpha.2", path = "../oliphaunt-wasix-postmaster-executor", default-features = false, features = [
+	"compat-cache-dir",
+] }
 virtual-fs = { version = "0.702.0-alpha.2", path = "../virtual-fs", default-features = false, features = [
 	"host-fs",
 ] }
@@ -281,6 +294,10 @@ pretty_assertions.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 colored.workspace = true
+windows-sys = { workspace = true, features = [
+	"Win32_Foundation",
+	"Win32_Storage_FileSystem",
+] }
 
 [package.metadata.binstall]
 pkg-fmt = "tgz"

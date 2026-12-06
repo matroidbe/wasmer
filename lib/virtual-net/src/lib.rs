@@ -79,6 +79,11 @@ pub trait VirtualIoSource: fmt::Debug + Send + Sync + 'static {
     /// Polls the source to see if there is data waiting
     fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>>;
 
+    /// Polls read readiness without eagerly buffering data when a backend can support it.
+    fn poll_read_ready_direct(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>> {
+        self.poll_read_ready(cx)
+    }
+
     /// Polls the source to see if data can be sent
     fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>>;
 }
@@ -181,6 +186,19 @@ pub trait VirtualNetworking: fmt::Debug + Send + Sync + 'static {
         reuse_addr: bool,
     ) -> Result<Box<dyn VirtualTcpListener + Sync>> {
         Err(NetworkError::Unsupported)
+    }
+
+    /// Listens for TCP connections and preserves the guest-requested accept
+    /// backlog when the backend can apply it.
+    async fn listen_tcp_with_backlog(
+        &self,
+        addr: SocketAddr,
+        only_v6: bool,
+        reuse_port: bool,
+        reuse_addr: bool,
+        backlog: usize,
+    ) -> Result<Box<dyn VirtualTcpListener + Sync>> {
+        self.listen_tcp(addr, only_v6, reuse_port, reuse_addr).await
     }
 
     /// Opens a UDP socket that listens on a specific IP and Port combination

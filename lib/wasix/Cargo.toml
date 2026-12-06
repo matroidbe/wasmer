@@ -126,7 +126,6 @@ toml.workspace = true
 pin-utils.workspace = true
 wasmparser.workspace = true
 crossbeam-channel.workspace = true
-bus.workspace = true
 
 [target.'cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))'.dependencies.reqwest]
 workspace = true
@@ -148,7 +147,11 @@ termios.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+	"Win32_Foundation",
+	"Win32_Security",
+	"Win32_System_Console",
 	"Win32_System_SystemInformation",
+	"Win32_System_Threading",
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -196,7 +199,9 @@ features = ["wasm_js"]
 default = ["sys-default"]
 
 time = ["tokio/time"]
-ctrlc = ["tokio/signal"]
+# Enables the explicit Unix host-lifecycle adapter. Merely enabling this
+# feature never installs process-global signal dispositions.
+ctrlc = []
 
 webc_runner_rt_wcgi = [
 	"hyper",

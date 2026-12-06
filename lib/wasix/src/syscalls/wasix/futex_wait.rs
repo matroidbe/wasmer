@@ -1,37 +1,36 @@
-use std::task::Waker;
+use std::{task::Waker, time::Instant};
 
 use super::*;
 use crate::syscalls::*;
 
 /// Poller returns true if its triggered and false if it times out
 struct FutexPoller {
-    state: Arc<WasiState>,
+    registry: WasiFutexRegistry,
     poller_idx: u64,
     futex_idx: u64,
-    expected: u32,
     timeout: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>>,
 }
 impl Future for FutexPoller {
     type Output = bool;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
-        let mut guard = self.state.futexs.lock().unwrap();
+        let poll_state = self.registry.with(|guard| {
+            // If the futex itself is no longer registered then it was likely
+            // woken by a wake call.
+            let Some(futex) = guard.futexes.get_mut(&self.futex_idx) else {
+                return 0;
+            };
+            let Some(waker) = futex.wakers.get_mut(&self.poller_idx) else {
+                return 1;
+            };
 
-        // If the futex itself is no longer registered then it was likely
-        // woken by a wake call
-        let futex = match guard.futexes.get_mut(&self.futex_idx) {
-            Some(f) => f,
-            None => return Poll::Ready(true),
-        };
-        let waker = match futex.wakers.get_mut(&self.poller_idx) {
-            Some(w) => w,
-            None => return Poll::Ready(true),
-        };
+            // Register the waker.
+            waker.replace(cx.waker().clone());
+            2
+        });
+        if poll_state != 2 {
+            return Poll::Ready(true);
+        }
 
-        // Register the waker
-        waker.replace(cx.waker().clone());
-
-        // Check for timeout
-        drop(guard);
         if let Some(timeout) = self.timeout.as_mut() {
             let timeout = timeout.as_mut();
             if timeout.poll(cx).is_ready() {
@@ -46,17 +45,22 @@ impl Future for FutexPoller {
 }
 impl Drop for FutexPoller {
     fn drop(&mut self) {
-        let mut guard = self.state.futexs.lock().unwrap();
-
-        let mut should_remove = false;
-        if let Some(futex) = guard.futexes.get_mut(&self.futex_idx) {
-            if let Some(Some(waker)) = futex.wakers.remove(&self.poller_idx) {
-                waker.wake();
+        let waker_to_wake = self.registry.with(|guard| {
+            let mut should_remove = false;
+            let mut waker_to_wake = None;
+            if let Some(futex) = guard.futexes.get_mut(&self.futex_idx) {
+                if let Some(Some(waker)) = futex.wakers.remove(&self.poller_idx) {
+                    waker_to_wake = Some(waker);
+                }
+                should_remove = futex.wakers.is_empty();
             }
-            should_remove = futex.wakers.is_empty();
-        }
-        if should_remove {
-            guard.futexes.remove(&self.futex_idx);
+            if should_remove {
+                guard.futexes.remove(&self.futex_idx);
+            }
+            waker_to_wake
+        });
+        if let Some(waker) = waker_to_wake {
+            waker.wake();
         }
     }
 }
@@ -115,8 +119,8 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
     };
     Span::current().record("timeout", format!("{timeout:?}"));
 
-    let state = env.state.clone();
-    let futex_idx: u64 = futex_ptr.offset().into();
+    let futex_addr: u64 = futex_ptr.offset().into();
+    let (registry, futex_idx) = wasi_try_ok!(WasiFutexRegistry::resolve(&env.state, futex_addr));
     Span::current().record("futex_idx", futex_idx);
 
     // We generate a new poller which also registers in the
@@ -125,24 +129,23 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
     // removed whenever the wake call is invoked (which could
     // be before the poller is polled).
     let poller = {
-        let mut guard = env.state.futexs.lock().unwrap();
-        guard.poller_seed += 1;
-        let poller_idx = guard.poller_seed;
-
-        // Create the timeout if one exists
         let timeout = timeout.map(|timeout| env.tasks().sleep_now(timeout));
+        let poller_idx = registry.with(|guard| {
+            guard.poller_seed += 1;
+            let poller_idx = guard.poller_seed;
 
-        // We insert the futex before we check the condition variable to avoid
-        // certain race conditions
-        let futex = guard.futexes.entry(futex_idx).or_default();
-        futex.wakers.insert(poller_idx, Default::default());
+            // We insert the futex before we check the condition variable to avoid
+            // certain race conditions.
+            let futex = guard.futexes.entry(futex_idx).or_default();
+            futex.wakers.insert(poller_idx, Default::default());
+            poller_idx
+        });
 
         Span::current().record("poller_idx", poller_idx);
         FutexPoller {
-            state: env.state.clone(),
+            registry,
             poller_idx,
             futex_idx,
-            expected,
             timeout,
         }
     };
@@ -160,17 +163,16 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
     // then the value is not set) - the poller will set it to true
     wasi_try_mem_ok!(ret_woken.write(&memory, Bool::False));
 
-    // We use asyncify on the poller and potentially go into deep sleep
+    // Wait on the futex while still processing signals.
     tracing::trace!("wait on {futex_idx}");
-    let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, Box::pin(poller))?;
-    if let AsyncifyAction::Finish(ctx, res) = res {
-        let mut env = ctx.data();
-        let memory = unsafe { env.memory_view(&ctx) };
-        if res {
-            wasi_try_mem_ok!(ret_woken.write(&memory, Bool::True));
-        } else {
-            wasi_try_mem_ok!(ret_woken.write(&memory, Bool::False));
-        }
+    let res = __asyncify(&mut ctx, None, async move { Ok(poller.await) })?;
+    let res = wasi_try_ok!(res);
+    let env = ctx.data();
+    let memory = unsafe { env.memory_view(&ctx) };
+    if res {
+        wasi_try_mem_ok!(ret_woken.write(&memory, Bool::True));
+    } else {
+        wasi_try_mem_ok!(ret_woken.write(&memory, Bool::False));
     }
     Ok(Errno::Success)
 }

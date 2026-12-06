@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::{path::PathBuf, str::FromStr};
 
 use anyhow::{Context, Result, bail};
-#[cfg(feature = "sys")]
+#[cfg(feature = "native-runtime")]
 use wasmer::sys::*;
 use wasmer::*;
 use wasmer_types::{Features, target::Target};
@@ -297,7 +297,6 @@ impl RuntimeOptions {
         filtered_backends.first().unwrap().get_engine(target, self)
     }
 
-    #[cfg(feature = "compiler")]
     /// Get the enabled Wasm features.
     pub fn get_features(&self, default_features: &Features) -> Result<Features> {
         if self.features.all {
@@ -323,10 +322,33 @@ impl RuntimeOptions {
         if self.features.reference_types {
             result.reference_types(true);
         }
+        if self.features.tail_call {
+            result.tail_call(true);
+        }
+        if self.features.module_linking {
+            result.module_linking(true);
+        }
+        if self.features.multi_memory {
+            result.multi_memory(true);
+        }
+        if self.features.memory64 {
+            result.memory64(true);
+        }
+        if self.features.exceptions {
+            result.exceptions(true);
+        }
+        if self.features.relaxed_simd {
+            result.relaxed_simd(true);
+        }
+        if self.features.extended_const {
+            result.extended_const(true);
+        }
+        if self.features.wide_arithmetic {
+            result.wide_arithmetic(true);
+        }
         Ok(result)
     }
 
-    #[cfg(feature = "compiler")]
     /// Get a copy of the default features with user-configured options
     pub fn get_configured_features(&self) -> Result<Features> {
         let features = Features::default();
@@ -531,6 +553,8 @@ impl BackendType {
             Self::Singlepass,
             #[cfg(feature = "v8")]
             Self::V8,
+            #[cfg(all(feature = "headless", not(feature = "compiler")))]
+            Self::Headless,
         ]
     }
 
@@ -644,7 +668,11 @@ impl BackendType {
             }
             #[cfg(feature = "v8")]
             Self::V8 => Ok(wasmer::v8::V8::new().into()),
-            Self::Headless => bail!("Headless is not a valid runtime to instantiate directly"),
+            Self::Headless => Ok(EngineBuilder::headless()
+                .set_features(Some(runtime_opts.get_configured_features()?))
+                .set_target(Some(target.clone()))
+                .engine()
+                .into()),
             #[allow(unreachable_patterns)]
             _ => bail!("Unsupported backend type"),
         }
@@ -663,7 +691,10 @@ impl BackendType {
             Self::LLVM => wasmer::BackendKind::LLVM,
             #[cfg(feature = "v8")]
             Self::V8 => wasmer::BackendKind::V8,
-            Self::Headless => return false, // Headless can't compile
+            // A headless engine does not compile the input module. Feature
+            // compatibility is enforced while deserializing the selected AOT
+            // artifact, so feature detection must not filter it out here.
+            Self::Headless => return true,
             #[allow(unreachable_patterns)]
             _ => return false,
         };

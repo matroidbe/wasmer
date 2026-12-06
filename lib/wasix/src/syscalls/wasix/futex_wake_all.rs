@@ -16,28 +16,29 @@ pub fn futex_wake_all<M: MemorySize>(
 
     let env = ctx.data();
     let memory = unsafe { env.memory_view(&ctx) };
-    let state = env.state.deref();
 
-    let pointer: u64 = futex_ptr.offset().into();
-    //Span::current().record("futex_idx", pointer);
-
-    let mut woken = false;
-    let woken = {
-        let mut guard = state.futexs.lock().unwrap();
-        if let Some(futex) = guard.futexes.remove(&pointer) {
-            for waker in futex.wakers {
-                if let Some(waker) = waker.1 {
-                    waker.wake();
+    let futex_addr: u64 = futex_ptr.offset().into();
+    let (registry, futex_idx) = wasi_try_ok!(WasiFutexRegistry::resolve(&env.state, futex_addr));
+    Span::current().record("futex_idx", futex_idx);
+    let (woken, wakers_to_wake) = registry.with(|guard| {
+        if let Some(futex) = guard.futexes.remove(&futex_idx) {
+            let mut wakers_to_wake = Vec::new();
+            for (poller_idx, waker) in futex.wakers {
+                if let Some(waker) = waker {
+                    wakers_to_wake.push(waker);
                 }
             }
-            tracing::trace!("wake_all (hit) on {pointer}");
-            true
+            tracing::trace!("wake_all (hit) on {futex_idx}");
+            (true, wakers_to_wake)
         } else {
-            tracing::trace!("wake_all (miss) on {pointer}");
-            true
+            tracing::trace!("wake_all (miss) on {futex_idx}");
+            (false, Vec::new())
         }
-    };
-    //Span::current().record("woken", woken);
+    });
+    for waker in wakers_to_wake {
+        waker.wake();
+    }
+    Span::current().record("woken", woken);
 
     let woken = match woken {
         false => Bool::False,

@@ -636,6 +636,83 @@ fn compiler_debug_dir_test(mut config: crate::Config) {
     assert!(Module::new(&store, wat).is_ok());
 }
 
+#[cfg(feature = "llvm")]
+#[test]
+fn llvm_rotates_and_atomic_fence_emit_expected_ir() {
+    use std::path::Path;
+    use tempfile::TempDir;
+    use wasmer_compiler::{CompilerConfig, EngineBuilder};
+    use wasmer_compiler_llvm::LLVMCallbacks;
+
+    fn collect_postopt_ir(dir: &Path, out: &mut String) {
+        for entry in std::fs::read_dir(dir).expect("debug directory must be readable") {
+            let entry = entry.expect("debug directory entry must be readable");
+            let path = entry.path();
+            if path.is_dir() {
+                collect_postopt_ir(&path, out);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".postopt.ll"))
+            {
+                out.push_str(
+                    &std::fs::read_to_string(&path)
+                        .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display())),
+                );
+            }
+        }
+    }
+
+    let mut compiler_config = wasmer_compiler_llvm::LLVM::new();
+    let temp = TempDir::new().expect("temp folder creation failed");
+    compiler_config.callbacks(Some(LLVMCallbacks::new(temp.path().to_path_buf()).unwrap()));
+    let store = Store::new(EngineBuilder::new(compiler_config));
+
+    let wat = r#"
+    (module
+      (memory 1 1 shared)
+      (func $fence (export "fence")
+        atomic.fence)
+      (func $rotl32 (export "rotl32") (param i32 i32) (result i32)
+        local.get 0
+        local.get 1
+        i32.rotl)
+      (func $rotr32 (export "rotr32") (param i32 i32) (result i32)
+        local.get 0
+        local.get 1
+        i32.rotr)
+      (func $rotl64 (export "rotl64") (param i64 i64) (result i64)
+        local.get 0
+        local.get 1
+        i64.rotl)
+      (func $rotr64 (export "rotr64") (param i64 i64) (result i64)
+        local.get 0
+        local.get 1
+        i64.rotr))
+    "#;
+
+    Module::new(&store, wat).expect("rotate module must compile");
+
+    let mut ir = String::new();
+    collect_postopt_ir(temp.path(), &mut ir);
+
+    assert!(ir.contains("call i32 @llvm.fshl.i32"));
+    assert!(ir.contains("call i32 @llvm.fshr.i32"));
+    assert!(ir.contains("call i64 @llvm.fshl.i64"));
+    assert!(ir.contains("call i64 @llvm.fshr.i64"));
+    assert!(ir.contains("fence seq_cst"));
+
+    let volatile_id = Box::new(wasmer_compiler_llvm::LLVM::new())
+        .compiler()
+        .deterministic_id();
+    let mut nonvolatile_config = wasmer_compiler_llvm::LLVM::new();
+    nonvolatile_config.non_volatile_memops(true);
+    let nonvolatile_id = Box::new(nonvolatile_config).compiler().deterministic_id();
+    assert_ne!(volatile_id, nonvolatile_id);
+    assert!(volatile_id.contains("-nv0-"));
+    assert!(nonvolatile_id.contains("-nv1-"));
+}
+
 #[compiler_test(issues)]
 fn issue_5795_memory_reset_size(mut config: crate::Config) {
     let wasm_bytes = wat2wasm(

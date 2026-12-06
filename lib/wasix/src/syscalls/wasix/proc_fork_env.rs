@@ -43,7 +43,7 @@ pub fn proc_fork_env<M: MemorySize>(
     // and associate a new context but otherwise shares things like the
     // file system interface. The handle to the forked process is stored
     // in the parent process context
-    let (mut child_env, child_handle) = match env.fork() {
+    let (mut child_env, child_handle, mut child_registration) = match env.fork_guarded() {
         Ok(p) => p,
         Err(err) => {
             tracing::error!("Could not fork process: {err}");
@@ -55,25 +55,54 @@ pub fn proc_fork_env<M: MemorySize>(
     // Write the child's PID to the provided pointer
     let memory = unsafe { env.memory_view(&ctx) };
     wasi_try_mem_ok!(child_pid_ptr.write(&memory, child_env.pid().raw()));
+    drop(memory);
 
+    // Add the child to the parent's list of children and notify the parent
+    // when the child exits.
+    let commit_result = { child_registration.commit_child() };
+    if let Err(err) = commit_result {
+        tracing::error!("Could not publish forked process: {err}");
+        // The ABI promises that failure does not leave a usable child PID.
+        let memory = unsafe { ctx.data().memory_view(&ctx) };
+        wasi_try_mem_ok!(child_pid_ptr.write(&memory, 0));
+        return Ok(Errno::Perm);
+    }
+    let child_execution = match child_env.process.acquire_execution_guard() {
+        Ok(execution) => execution,
+        Err(err) => {
+            tracing::error!("Could not lease forked child execution: {err}");
+            child_registration.rollback_child(Errno::Canceled.into());
+            let memory = unsafe { ctx.data().memory_view(&ctx) };
+            wasi_try_mem_ok!(child_pid_ptr.write(&memory, 0));
+            return Ok(Errno::Perm);
+        }
+    };
+    let parent_execution = match ctx.data().acquire_parent_execution_guard() {
+        Ok(execution) => execution,
+        Err(err) => {
+            tracing::error!("Could not retain vfork parent execution: {err}");
+            child_execution.finish(Ok(Errno::Canceled.into()));
+            child_registration.rollback_child(Errno::Canceled.into());
+            let memory = unsafe { ctx.data().memory_view(&ctx) };
+            wasi_try_mem_ok!(child_pid_ptr.write(&memory, 0));
+            return Ok(Errno::Perm);
+        }
+    };
     let parent_env = ctx.data_mut();
-
-    // Add the child to the parent's list of children
-    parent_env
-        .process
-        .lock()
-        .children
-        .push(child_env.process.clone());
     // Swap the current environment with the child environment
     child_env.swap_inner(parent_env);
     std::mem::swap(parent_env, &mut child_env);
 
+    parent_execution.arm_fail_closed();
     let previous_vfork = parent_env.vfork.replace(WasiVFork {
         asyncify: None,
         env: Box::new(child_env),
         handle: child_handle,
+        parent_execution,
+        child_execution,
     });
     assert!(previous_vfork.is_none()); // Already checked at the start of the function
+    child_registration.complete_child_launch(ctx.data().tasks());
 
     Ok(Errno::Success)
 }

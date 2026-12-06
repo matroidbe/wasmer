@@ -78,6 +78,42 @@ impl InstanceAllocator {
         Vec<NonNull<VMGlobalDefinition>>,
     ) {
         let offsets = VMOffsets::new(mem::size_of::<usize>() as u8, module);
+        // SAFETY: the offsets were derived immediately above from this exact
+        // module and the host pointer width.
+        unsafe { Self::new_with_offsets(offsets, module) }
+    }
+
+    /// Allocates instance data using precomputed host-layout offsets.
+    ///
+    /// This is the cached-offset counterpart of [`InstanceAllocator::new`].
+    /// It avoids rescanning an immutable module when many instances are
+    /// created from the same compiled artifact.
+    ///
+    /// # Safety
+    ///
+    /// `offsets` must equal
+    /// `VMOffsets::new(size_of::<usize>() as u8, module)` for this exact
+    /// `module`. Supplying offsets from another module or pointer width can
+    /// under-allocate the dynamically sized VMContext and lead to invalid
+    /// pointer writes while the instance is initialized.
+    #[allow(clippy::type_complexity)]
+    pub unsafe fn new_with_offsets(
+        offsets: VMOffsets,
+        module: &ModuleInfo,
+    ) -> (
+        Self,
+        Vec<NonNull<VMMemoryDefinition>>,
+        Vec<NonNull<VMTableDefinition>>,
+        Vec<NonNull<VMGlobalDefinition>>,
+    ) {
+        debug_assert_eq!(
+            format!("{offsets:?}"),
+            format!(
+                "{:?}",
+                VMOffsets::new(mem::size_of::<usize>() as u8, module)
+            ),
+            "precomputed VMOffsets do not match the supplied module"
+        );
         let instance_layout = Self::instance_layout(&offsets);
 
         #[allow(clippy::cast_ptr_alignment)]
@@ -255,5 +291,36 @@ impl InstanceAllocator {
     /// Get the [`VMOffsets`] for the allocated buffer.
     pub(crate) fn offsets(&self) -> &VMOffsets {
         &self.offsets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmoffsets_are_deterministic_for_a_module() {
+        let module = ModuleInfo::default();
+        let pointer_size = mem::size_of::<usize>() as u8;
+
+        assert_eq!(
+            format!("{:?}", VMOffsets::new(pointer_size, &module)),
+            format!("{:?}", VMOffsets::new(pointer_size, &module))
+        );
+    }
+
+    #[test]
+    fn cached_offsets_produce_the_same_allocator_layout() {
+        let module = ModuleInfo::default();
+        let (computed, _, _, _) = InstanceAllocator::new(&module);
+        let offsets = VMOffsets::new(mem::size_of::<usize>() as u8, &module);
+        // SAFETY: `offsets` was computed from this exact module and host.
+        let (cached, _, _, _) = unsafe { InstanceAllocator::new_with_offsets(offsets, &module) };
+
+        assert_eq!(computed.instance_layout, cached.instance_layout);
+        assert_eq!(
+            computed.offsets.size_of_vmctx(),
+            cached.offsets.size_of_vmctx()
+        );
     }
 }

@@ -20,15 +20,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Error, anyhow, bail};
+use anyhow::{Context, Error, anyhow, bail, ensure};
 use clap::{Parser, ValueEnum};
 use colored::Colorize;
 use futures::future::BoxFuture;
 use indicatif::{MultiProgress, ProgressBar};
+use oliphaunt_wasix_postmaster_executor::sealed;
 use once_cell::sync::Lazy;
 use tempfile::NamedTempFile;
 use url::Url;
-#[cfg(feature = "sys")]
+#[cfg(feature = "native-runtime")]
 use wasmer::sys::NativeEngineExt;
 use wasmer::{
     AsStoreMut, DeserializeError, Engine, Function, Imports, Instance, Module, RuntimeError, Store,
@@ -45,8 +46,10 @@ use wasmer_types::ModuleHash;
 
 #[cfg(feature = "journal")]
 use wasmer_wasix::journal::{LogFileJournal, SnapshotTrigger};
+#[cfg(any(unix, windows))]
+use wasmer_wasix::os::task::HostLifecycleSupervisor;
 use wasmer_wasix::{
-    Runtime, SpawnError, WasiError,
+    ResourceLimits, Runtime, SpawnError, WasiError,
     bin_factory::{BinaryPackage, BinaryPackageCommand},
     journal::CompactingLogFileJournal,
     runners::{
@@ -57,11 +60,8 @@ use wasmer_wasix::{
         wcgi::{self, AbortHandle, NoOpWcgiCallbacks, WcgiRunner},
     },
     runtime::{
-        OverriddenRuntime,
-        module_cache::{CacheError, HashedModuleData},
-        package_loader::PackageLoader,
-        resolver::QueryError,
-        task_manager::VirtualTaskManagerExt,
+        OverriddenRuntime, module_cache::ModuleCache, package_loader::PackageLoader,
+        resolver::QueryError, task_manager::VirtualTaskManagerExt,
     },
 };
 use webc::Container;
@@ -76,10 +76,54 @@ use crate::{
 };
 
 use self::{
-    package_source::CliPackageSource, runtime::MonitoringRuntime, target::ExecutableTarget,
+    package_source::CliPackageSource,
+    runtime::{CliTokioRuntimePolicy, MonitoringRuntime},
+    target::ExecutableTarget,
 };
 
 const TICK: Duration = Duration::from_millis(250);
+const WASIX_STACK_RLIMIT_DIVISOR: u64 = 8;
+
+#[cfg(any(unix, windows))]
+fn attach_cli_host_lifecycle(runner: &mut WasiRunner) -> Result<(), Error> {
+    let supervisor = HostLifecycleSupervisor::install()
+        .context("Unable to install exclusive CLI host lifecycle supervision")?;
+    runner.with_host_lifecycle_supervisor(Arc::new(supervisor));
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn attach_cli_host_lifecycle(_runner: &mut WasiRunner) -> Result<(), Error> {
+    Ok(())
+}
+
+fn conservative_stack_resource_limit(stack_size: usize) -> u64 {
+    ((stack_size as u64) / WASIX_STACK_RLIMIT_DIVISOR).max(1)
+}
+
+fn resource_limits_for_engine(engine: &Engine, stack_size: Option<usize>) -> ResourceLimits {
+    ResourceLimits {
+        stack: {
+            #[cfg(feature = "native-runtime")]
+            {
+                if engine.is_sys() {
+                    if let Some(stack_size) = stack_size {
+                        wasmer_vm::set_stack_size(stack_size);
+                    }
+                    Some(conservative_stack_resource_limit(
+                        wasmer_vm::get_stack_size(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "native-runtime"))]
+            {
+                None
+            }
+        },
+    }
+}
 
 /// The unstable `wasmer run` subcommand.
 #[derive(Debug, Parser)]
@@ -95,6 +139,10 @@ pub struct Run {
     /// Set the default stack size (default is 1048576)
     #[clap(long = "stack-size")]
     stack_size: Option<usize>,
+    /// Run a verified, precompiled-only executable closure.
+    #[cfg(feature = "headless")]
+    #[clap(long = "sealed-module-manifest", value_name = "PATH")]
+    sealed_module_manifest: Option<PathBuf>,
     /// The entrypoint module for webc packages.
     #[clap(short, long, aliases = &["command", "command-name"])]
     entrypoint: Option<String>,
@@ -115,6 +163,17 @@ pub struct Run {
 }
 
 impl Run {
+    fn sealed_manifest_path(&self) -> Option<&Path> {
+        #[cfg(feature = "headless")]
+        {
+            self.sealed_module_manifest.as_deref()
+        }
+        #[cfg(not(feature = "headless"))]
+        {
+            None
+        }
+    }
+
     #[cfg(feature = "napi-v8")]
     fn module_needs_napi(module: &Module) -> bool {
         let (napi_version, napi_extension_version) = wasmer_napi::module_needs_napi(module);
@@ -187,9 +246,28 @@ impl Run {
 
         pb.set_message("Initializing the WebAssembly VM");
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let sealed_manifest_path = self.sealed_manifest_path().map(Path::to_path_buf);
+        let sealed_manifest = sealed_manifest_path
+            .as_deref()
+            .map(|manifest| {
+                let input = match &self.input {
+                    CliPackageSource::File(path) => path.as_path(),
+                    _ => bail!("--sealed-module-manifest requires a local executable file input"),
+                };
+                sealed::prepare(manifest, input)
+            })
+            .transpose()?;
+        let sealed_runtime_identity = sealed_manifest
+            .as_ref()
+            .and_then(sealed::PreparedSealedManifest::runtime_identity);
+        let tokio_runtime_policy = CliTokioRuntimePolicy::select(sealed_runtime_identity);
+        tracing::info!(
+            policy_id = tokio_runtime_policy.id(),
+            workload_id = ?tokio_runtime_policy.workload_id(),
+            configured_worker_threads = ?tokio_runtime_policy.configured_worker_threads(),
+            "Selected CLI Tokio runtime policy"
+        );
+        let runtime = tokio_runtime_policy.build()?;
         let handle = runtime.handle().clone();
 
         // Check for the preferred webc version.
@@ -210,7 +288,9 @@ impl Run {
 
         // Try to detect WebAssembly features before selecting a backend
         tracing::info!("Input source: {:?}", self.input);
-        if let CliPackageSource::File(path) = &self.input {
+        if sealed_manifest_path.is_none()
+            && let CliPackageSource::File(path) = &self.input
+        {
             tracing::info!("Input file path: {}", path.display());
 
             // Try to read and detect any file that exists, regardless of extension
@@ -275,20 +355,24 @@ impl Run {
         let engine_kind = engine.deterministic_id();
         tracing::info!("Executing on backend {engine_kind:?}");
 
-        #[cfg(feature = "sys")]
-        if engine.is_sys() && self.stack_size.is_some() {
-            wasmer_vm::set_stack_size(self.stack_size.unwrap());
-        }
+        let sealed_modules = sealed_manifest
+            .map(|manifest| sealed::load(manifest, &engine))
+            .transpose()?;
+        let sealed_module_cache = sealed_modules
+            .as_ref()
+            .map(|sealed| sealed.module_cache.clone() as Arc<dyn ModuleCache + Send + Sync>);
 
-        let engine = engine.clone();
+        let resource_limits = resource_limits_for_engine(&engine, self.stack_size);
 
         let runtime = self.wasi.prepare_runtime(
-            engine,
+            engine.clone(),
             &self.env,
             &capabilities::get_capability_cache_path(&self.env, &self.input)?,
             runtime,
             preferred_webc_version,
             self.rt.compiler_debug_dir.is_some(),
+            resource_limits,
+            sealed_module_cache,
         )?;
 
         // This is a slow operation, so let's temporarily wrap the runtime with
@@ -301,7 +385,20 @@ impl Run {
         let runtime: Arc<dyn Runtime + Send + Sync> = monitoring_runtime.runtime.clone();
         let monitoring_runtime: Arc<dyn Runtime + Send + Sync> = monitoring_runtime;
 
-        let target = self.input.resolve_target(&monitoring_runtime, &pb)?;
+        let (target, sealed_executables) = match sealed_modules {
+            Some(sealed) => (
+                ExecutableTarget::WebAssembly {
+                    module: sealed.module,
+                    module_hash: sealed.module_hash,
+                    path: sealed.path,
+                },
+                sealed.executables,
+            ),
+            None => (
+                self.input.resolve_target(&monitoring_runtime, &pb)?,
+                Vec::new(),
+            ),
+        };
 
         if let ExecutableTarget::Package(ref pkg) = target {
             self.wasi
@@ -320,7 +417,13 @@ impl Run {
                     module,
                     module_hash,
                     path,
-                } => self.execute_wasm(&path, module, module_hash, runtime.clone()),
+                } => self.execute_wasm(
+                    &path,
+                    module,
+                    module_hash,
+                    runtime.clone(),
+                    sealed_executables,
+                ),
                 ExecutableTarget::Package(pkg) => {
                     // Check if we should update the engine based on the WebC package features
                     if let Some(cmd) = pkg.get_entrypoint_command()
@@ -359,15 +462,17 @@ impl Run {
                                         &self.env,
                                         &self.input,
                                     )?;
+                                let new_resource_limits =
+                                    resource_limits_for_engine(&new_engine, self.stack_size);
                                 let new_runtime = self.wasi.prepare_runtime(
                                     new_engine,
                                     &self.env,
                                     &capability_cache_path,
-                                    tokio::runtime::Builder::new_multi_thread()
-                                        .enable_all()
-                                        .build()?,
+                                    tokio_runtime_policy.build()?,
                                     preferred_webc_version,
                                     self.rt.compiler_debug_dir.is_some(),
+                                    new_resource_limits,
+                                    None,
                                 )?;
 
                                 let new_runtime = Arc::new(MonitoringRuntime::new(
@@ -405,9 +510,10 @@ impl Run {
         module: Module,
         module_hash: ModuleHash,
         runtime: Arc<dyn Runtime + Send + Sync>,
+        sealed_executables: Vec<(String, ModuleHash)>,
     ) -> Result<(), Error> {
         if wasmer_wasix::is_wasi_module(&module) || wasmer_wasix::is_wasix_module(&module) {
-            self.execute_wasi_module(path, module, module_hash, runtime)
+            self.execute_wasi_module(path, module, module_hash, runtime, sealed_executables)
         } else {
             self.execute_pure_wasm_module(&module)
         }
@@ -495,6 +601,7 @@ impl Run {
 
         // Assume webcs are always WASIX
         let mut runner = self.build_wasi_runner(&runtime, true)?;
+        attach_cli_host_lifecycle(&mut runner)?;
         #[cfg(feature = "napi-v8")]
         self.configure_wasi_runner_for_napi(&module, &mut runner);
         Runner::run_command(&mut runner, command_name, pkg, runtime)
@@ -696,12 +803,17 @@ impl Run {
         module: Module,
         module_hash: ModuleHash,
         runtime: Arc<dyn Runtime + Send + Sync>,
+        sealed_executables: Vec<(String, ModuleHash)>,
     ) -> Result<(), Error> {
         let program_name = wasm_path.display().to_string();
         let runtime = self.maybe_wrap_runtime_with_napi(&module, runtime)?;
 
         let mut runner =
             self.build_wasi_runner(&runtime, wasmer_wasix::is_wasix_module(&module))?;
+        attach_cli_host_lifecycle(&mut runner)?;
+        for (guest_path, sealed_hash) in sealed_executables {
+            runner.with_sealed_module(guest_path, sealed_hash, None);
+        }
         self.configure_wasi_runner_for_napi(&module, &mut runner);
         runner.run_wasm(
             RuntimeOrEngine::Runtime(runtime),
@@ -904,4 +1016,35 @@ fn get_exit_code(
     }
 
     None
+}
+
+#[cfg(all(test, feature = "headless", not(feature = "compiler")))]
+mod tests {
+    use super::*;
+
+    struct StackSizeRestore(usize);
+
+    impl Drop for StackSizeRestore {
+        fn drop(&mut self) {
+            wasmer_vm::set_stack_size(self.0);
+        }
+    }
+
+    #[test]
+    fn headless_stack_size_sets_vm_and_guest_limit() {
+        let run = Run::try_parse_from(["run", "--stack-size", "33554432", "probe.wasm"])
+            .expect("headless run arguments should parse");
+        let engine = run
+            .rt
+            .get_engine(&Target::default())
+            .expect("headless engine should be available");
+        assert_eq!(engine.deterministic_id(), "engine-headless");
+
+        let previous_stack_size = wasmer_vm::get_stack_size();
+        let _restore = StackSizeRestore(previous_stack_size);
+        let limits = resource_limits_for_engine(&engine, run.stack_size);
+
+        assert_eq!(wasmer_vm::get_stack_size(), 33_554_432);
+        assert_eq!(limits.stack, Some(4_194_304));
+    }
 }

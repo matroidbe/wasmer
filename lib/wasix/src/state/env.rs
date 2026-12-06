@@ -1,5 +1,6 @@
 #[cfg(feature = "journal")]
 use crate::journal::{DynJournal, JournalEffector, SnapshotTrigger};
+use crate::runtime::task_manager::TaskWasmAcceptedExecutionGuard;
 use crate::{
     Runtime, VirtualTaskManager, WasiControlPlane, WasiEnvBuilder, WasiError, WasiFunctionEnv,
     WasiResult, WasiRuntimeError, WasiStateCreationError, WasiThreadError, WasiVFork,
@@ -8,8 +9,8 @@ use crate::{
     fs::{WasiFsRoot, WasiInodes},
     import_object_for_all_wasi_versions,
     os::task::{
-        control_plane::ControlPlaneError,
-        process::{WasiProcess, WasiProcessId},
+        control_plane::{ControlPlaneError, WasiProcessRegistrationGuard},
+        process::{WasiProcess, WasiProcessExecutionGuard, WasiProcessId},
         thread::{WasiMemoryLayout, WasiThread, WasiThreadHandle, WasiThreadId},
     },
     syscalls::platform_clock_time_get,
@@ -21,7 +22,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     str,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use virtual_fs::{FileSystem, FsError, VirtualFile};
@@ -41,7 +42,10 @@ use wasmer_wasix_types::{
 use webc::metadata::annotations::Wasi;
 
 pub use super::handles::*;
-use super::{Linker, WasiState, context_switching::ContextSwitchingEnvironment, conv_env_vars};
+use super::{
+    Linker, PreinitializedMemoryImageMode, WasiState,
+    context_switching::ContextSwitchingEnvironment, conv_env_vars,
+};
 
 async fn write_readonly_buffer_to_fs(
     fs: &WasiFsRoot,
@@ -127,6 +131,10 @@ impl WasiEnvInit {
                 args: std::sync::Mutex::new(self.state.args.lock().unwrap().clone()),
                 envs: std::sync::Mutex::new(self.state.envs.lock().unwrap().deref().clone()),
                 signals: std::sync::Mutex::new(self.state.signals.lock().unwrap().deref().clone()),
+                shared_futex_registries: Default::default(),
+                shared_memory_mappings: Default::default(),
+                shared_memory_exec_phase: Default::default(),
+                shared_memory_exec_reservations: Default::default(),
                 preopen: self.state.preopen.clone(),
             },
             runtime: self.runtime.clone(),
@@ -171,6 +179,14 @@ pub struct WasiEnv {
     /// List of the handles that are owned by this context
     /// (this can be used to ensure that threads own themselves or others)
     pub owned_handles: Vec<WasiThreadHandle>,
+    /// The sole deferred execution owner retained across an in-place vfork
+    /// process switch. Nested vfork is unsupported, so an `Option` encodes the
+    /// real cardinality and makes per-switch accumulation impossible.
+    pub(crate) deferred_parent_execution: Option<WasiProcessExecutionGuard>,
+    /// Weak identity of the accepted TaskWasm that owns the physical module
+    /// instance currently stored in `inner`. It is deliberately not cloned;
+    /// `swap_inner` moves it with that physical instance across vfork.
+    current_task_wasm_owner: Weak<()>,
     /// Implementation of the WASI runtime.
     pub runtime: Arc<dyn Runtime + Send + Sync + 'static>,
 
@@ -231,6 +247,10 @@ impl Clone for WasiEnv {
             bin_factory: self.bin_factory.clone(),
             inner: Default::default(),
             owned_handles: self.owned_handles.clone(),
+            // Generic clones are non-owning. Only an explicitly declared
+            // same-thread continuation may alias a deferred vfork owner.
+            deferred_parent_execution: None,
+            current_task_wasm_owner: Weak::new(),
             runtime: self.runtime.clone(),
             capabilities: self.capabilities.clone(),
             enable_deep_sleep: self.enable_deep_sleep,
@@ -244,7 +264,136 @@ impl Clone for WasiEnv {
     }
 }
 
+fn retire_finished_process_tree(
+    control_plane: &WasiControlPlane,
+    process: &WasiProcess,
+) -> Result<(), ControlPlaneError> {
+    let descendants = process.begin_epoch_retirement()?;
+    for descendant in &descendants {
+        control_plane.retire_process_epoch(descendant)?;
+        descendant.retire_epoch_task_registrations();
+    }
+    control_plane.retire_process_epoch(process)?;
+    process.retire_epoch_task_registrations();
+    for descendant in &descendants {
+        descendant.clear_retired_children();
+    }
+    process.clear_retired_children();
+    Ok(())
+}
+
 impl WasiEnv {
+    /// Binds a pending TaskWasm's unforgeable identity before Wasmer can run
+    /// guest start functions during instantiation. The pending guard remains
+    /// fail-closed; this only establishes which physical execution may request
+    /// an in-place vfork ownership handoff.
+    pub(crate) fn bind_pending_task_wasm_execution(
+        &mut self,
+        thread: &WasiThread,
+        owner_identity: &Arc<()>,
+    ) {
+        assert!(
+            thread.same_identity(&self.thread),
+            "pending TaskWasm thread does not match its environment"
+        );
+        let owner = Arc::downgrade(owner_identity);
+        assert!(
+            self.current_task_wasm_owner.upgrade().is_none()
+                || Weak::ptr_eq(&self.current_task_wasm_owner, &owner),
+            "environment is already bound to a different TaskWasm"
+        );
+        self.current_task_wasm_owner = owner;
+    }
+
+    /// Transfers bounded process-switch ownership to an accepted TaskWasm for
+    /// the exact restored guest thread. The accepted successor already holds
+    /// its own lease, so predecessor release remains successor-before-
+    /// predecessor without consulting process-wide lease counts.
+    pub(crate) fn accept_task_wasm_execution(&mut self, accepted: &TaskWasmAcceptedExecutionGuard) {
+        assert!(
+            accepted.thread().same_identity(&self.thread),
+            "accepted TaskWasm thread does not match its environment"
+        );
+        let accepted_owner = Arc::downgrade(accepted.owner_identity());
+        assert!(
+            Weak::ptr_eq(&self.current_task_wasm_owner, &accepted_owner)
+                && self.current_task_wasm_owner.upgrade().is_some(),
+            "accepted TaskWasm does not match the pending owner bound before instantiation"
+        );
+        let Some(guard) = self.deferred_parent_execution.take() else {
+            return;
+        };
+        assert!(
+            guard.try_handoff_to_accepted_task_wasm(&self.process, accepted.thread()),
+            "deferred parent execution does not match its accepted successor"
+        );
+    }
+
+    pub(crate) fn clear_task_wasm_execution(&mut self) {
+        self.current_task_wasm_owner = Weak::new();
+        self.deferred_parent_execution.take();
+    }
+
+    /// Restores a supplemental owner after switching back to its process. The
+    /// common path hands it directly to the still-accepted TaskWasm. If no
+    /// such successor exists, one fail-closed owner is retained until a later
+    /// accepted callback can adopt it.
+    pub(crate) fn restore_parent_execution_guard(&mut self, guard: WasiProcessExecutionGuard) {
+        assert!(
+            guard.matches_process_thread(&self.process, &self.thread),
+            "restored parent execution does not match its environment"
+        );
+        if guard.try_handoff_to_current_task_wasm(
+            &self.process,
+            &self.thread,
+            &self.current_task_wasm_owner,
+        ) {
+            return;
+        }
+        assert!(
+            self.deferred_parent_execution.is_none(),
+            "nested deferred parent execution ownership is unsupported"
+        );
+        self.deferred_parent_execution = Some(guard);
+    }
+
+    pub(crate) fn acquire_parent_execution_guard(
+        &self,
+    ) -> Result<WasiProcessExecutionGuard, ControlPlaneError> {
+        self.process.acquire_supplemental_execution_guard(
+            self.thread.clone(),
+            self.current_task_wasm_owner.clone(),
+        )
+    }
+
+    /// Clones process-visible WASI state for a newly spawned guest thread
+    /// without copying execution ownership that belongs to the calling thread.
+    pub(crate) fn clone_for_thread_spawn(
+        &self,
+        thread: WasiThread,
+        layout: WasiMemoryLayout,
+    ) -> Self {
+        assert!(
+            self.vfork.is_none(),
+            "a vfork child cannot spawn a guest thread"
+        );
+        let mut env = self.clone();
+        env.deferred_parent_execution.take();
+        env.current_task_wasm_owner = Weak::new();
+        env.thread = thread;
+        env.layout = layout;
+        env
+    }
+
+    /// Clones an environment for a successor TaskWasm of the exact same guest
+    /// thread. This is the only clone path allowed to carry the one deferred
+    /// parent execution owner across deep sleep or exec continuation.
+    pub(crate) fn take_for_same_thread_continuation(&mut self) -> Self {
+        let mut env = self.clone();
+        env.deferred_parent_execution = self.deferred_parent_execution.take();
+        env
+    }
+
     /// Construct a new [`WasiEnvBuilder`] that allows customizing an environment.
     pub fn builder(program_name: impl Into<String>) -> WasiEnvBuilder {
         WasiEnvBuilder::new(program_name)
@@ -252,13 +401,32 @@ impl WasiEnv {
 
     /// Forking the WasiState is used when either fork or vfork is called
     pub fn fork(&self) -> Result<(Self, WasiThreadHandle), ControlPlaneError> {
-        let process = self.control_plane.new_process(self.process.module_hash)?;
-        let handle = process.new_thread(self.layout.clone(), ThreadStartType::MainThread)?;
+        let (env, handle, mut registration) = self.fork_guarded()?;
+        registration.commit_child()?;
+        registration.complete_child_launch(self.tasks());
+        Ok((env, handle))
+    }
+
+    /// Internal fork transaction whose process registration is committed only
+    /// when the syscall crosses its externally observable success boundary.
+    pub(crate) fn fork_guarded(
+        &self,
+    ) -> Result<(Self, WasiThreadHandle, WasiProcessRegistrationGuard), ControlPlaneError> {
+        let (process, handle, registration) = self
+            .control_plane
+            .new_child_process_with_main_thread_guarded(
+                &self.process,
+                self.process.module_hash,
+                self.layout.clone(),
+            )?;
 
         let thread = handle.as_thread();
         thread.copy_stack_from(&self.thread);
 
-        let state = Arc::new(self.state.fork());
+        let state = self.state.fork_with(|_| {}).map_err(|errno| {
+            tracing::warn!(%errno, "could not fork process state");
+            ControlPlaneError::SharedMemoryForkUnavailable
+        })?;
 
         let bin_factory = self.bin_factory.clone();
 
@@ -272,7 +440,11 @@ impl WasiEnv {
             bin_factory,
             state,
             inner: Default::default(),
-            owned_handles: Vec::new(),
+            // The child owns its main-thread lifetime. Parent environments
+            // must never accumulate handles for already-joined children.
+            owned_handles: vec![handle.clone()],
+            deferred_parent_execution: None,
+            current_task_wasm_owner: Weak::new(),
             runtime: self.runtime.clone(),
             capabilities: self.capabilities.clone(),
             enable_deep_sleep: self.enable_deep_sleep,
@@ -283,7 +455,7 @@ impl WasiEnv {
             disable_fs_cleanup: self.disable_fs_cleanup,
             context_switching_environment: None,
         };
-        Ok((new_env, handle))
+        Ok((new_env, handle, registration))
     }
 
     pub fn pid(&self) -> WasiProcessId {
@@ -297,22 +469,35 @@ impl WasiEnv {
     /// Returns true if this WASM process will need and try to use
     /// asyncify while its running which normally means.
     pub fn will_use_asyncify(&self) -> bool {
-        self.inner()
-            .static_module_instance_handles()
-            .map(|handles| self.enable_deep_sleep || handles.has_stack_checkpoint)
-            .unwrap_or(false)
+        let handles = self.inner().main_module_instance_handles();
+        self.enable_deep_sleep || handles.has_stack_checkpoint
     }
 
     /// Re-initializes this environment so that it can be executed again
     pub fn reinit(&mut self) -> Result<(), WasiStateCreationError> {
+        // Verify the whole old process tree before mutating registry, handle,
+        // descriptor, or task-count state. Rejection therefore leaves the
+        // reusable environment exactly as it was. Success seals the epoch;
+        // any later filesystem/setup error is terminal for that old epoch and
+        // a second reinit attempt is rejected as ProcessRetiring.
+        retire_finished_process_tree(&self.control_plane, &self.process)?;
+        self.owned_handles.clear();
+        self.deferred_parent_execution.take();
+        self.current_task_wasm_owner = Weak::new();
+
         // If the cleanup logic is enabled then we need to rebuild the
         // file descriptors which would have been destroyed when the
         // main thread exited
         if !self.disable_fs_cleanup {
             // First we clear any open files as the descriptors would
             // otherwise clash
-            if let Ok(mut map) = self.state.fs.fd_map.write() {
-                map.clear();
+            let removed = if let Ok(mut map) = self.state.fs.fd_map.write() {
+                map.drain_deferred()
+            } else {
+                Vec::new()
+            };
+            for fd in removed {
+                fd.release_descriptor();
             }
             self.state.fs.preopen_fds.write().unwrap().clear();
             *self.state.fs.current_dir.lock().unwrap() = "/".to_string();
@@ -331,21 +516,17 @@ impl WasiEnv {
                 .map_err(WasiStateCreationError::WasiFsSetupError)?;
         }
 
-        // The process and thread state need to be reset
-        self.process = WasiProcess::new(
-            self.process.pid,
-            self.process.module_hash,
-            self.process.compute.clone(),
-        );
-        self.thread = WasiThread::new(
-            self.thread.pid(),
-            self.thread.tid(),
-            self.thread.is_main(),
-            self.process.finished.clone(),
-            self.process.compute.must_upgrade().register_task()?,
-            self.thread.memory_layout().clone(),
-            self.thread.thread_start_type(),
-        );
+        // Allocate a fresh PID and register the replacement main thread through
+        // the same guarded process/thread transaction used by spawn and fork.
+        let module_hash = self.process.module_hash;
+        let (process, handle, mut registration) = self
+            .control_plane
+            .new_process_with_main_thread_guarded(module_hash, self.layout.clone())?;
+        let thread = handle.as_thread();
+        registration.commit();
+        self.process = process;
+        self.thread = thread;
+        self.owned_handles.push(handle);
 
         Ok(())
     }
@@ -377,13 +558,12 @@ impl WasiEnv {
         self.try_inner()
             .map(|handles| {
                 handles
-                    .static_module_instance_handles()
-                    .map(|handles| {
-                        handles.asyncify_get_state.is_some()
-                            && handles.asyncify_start_rewind.is_some()
-                            && handles.asyncify_start_unwind.is_some()
-                    })
-                    .unwrap_or(false)
+                    .main_module_instance_handles()
+                    .supports_asyncify_stack_rewind()
+                    && handles
+                        .main_module_instance_handles()
+                        .asyncify_get_state
+                        .is_some()
             })
             .unwrap_or(false)
     }
@@ -398,10 +578,11 @@ impl WasiEnv {
         init: WasiEnvInit,
         module_hash: ModuleHash,
     ) -> Result<Self, WasiRuntimeError> {
-        let process = if let Some(p) = init.process {
-            p
+        let (process, process_registration) = if let Some(p) = init.process {
+            (p, None)
         } else {
-            init.control_plane.new_process(module_hash)?
+            let (process, registration) = init.control_plane.new_process_guarded(module_hash)?;
+            (process, Some(registration))
         };
 
         #[cfg(feature = "journal")]
@@ -418,6 +599,7 @@ impl WasiEnv {
             process.new_thread(layout.clone(), ThreadStartType::MainThread)?
         };
 
+        let state = Arc::new(init.state);
         let mut env = Self {
             control_plane: init.control_plane,
             process,
@@ -425,9 +607,11 @@ impl WasiEnv {
             layout,
             vfork: None,
             poll_seed: 0,
-            state: Arc::new(init.state),
+            state,
             inner: Default::default(),
             owned_handles: Vec::new(),
+            deferred_parent_execution: None,
+            current_task_wasm_owner: Weak::new(),
             #[cfg(feature = "journal")]
             enable_journal: init.runtime.active_journal().is_some(),
             #[cfg(not(feature = "journal"))]
@@ -455,6 +639,10 @@ impl WasiEnv {
         #[cfg(feature = "sys")]
         env.map_commands(init.mapped_commands.clone())?;
 
+        if let Some(mut registration) = process_registration {
+            registration.commit();
+        }
+
         Ok(env)
     }
 
@@ -467,15 +655,40 @@ impl WasiEnv {
         memory: Option<Memory>,
         update_layout: bool,
         call_initialize: bool,
-        parent_linker_and_ctx: Option<(Linker, &mut FunctionEnvMut<WasiEnv>)>,
+        preinitialized_memory_image: Option<PreinitializedMemoryImageMode>,
+        fresh_zeroed_memory: bool,
+        parent_linker_and_ctx: Option<(Linker, &mut FunctionEnvMut<'_, WasiEnv>)>,
     ) -> Result<(Instance, WasiFunctionEnv), WasiThreadError> {
         let pid = self.process.pid();
 
         let mut store = store.as_store_mut();
         let engine = self.runtime().engine();
-        let mut func_env = WasiFunctionEnv::new(&mut store, self);
+        let mut func_env = { WasiFunctionEnv::new(&mut store, self) };
 
         let is_dl = super::linker::is_dynamically_linked(&module);
+        if !is_dl
+            && func_env
+                .data(&store)
+                .state
+                .has_shared_memory_exec_reservations()
+        {
+            return Err(WasiThreadError::LinkError(Arc::new(
+                super::linker::LinkError::SharedMemoryExecReservation(
+                    "fresh exec images with inherited mappings require an imported linear memory that can be reserved before module start"
+                        .to_string(),
+                ),
+            )));
+        }
+        if preinitialized_memory_image.is_some() && (!is_dl || parent_linker_and_ctx.is_some()) {
+            let reason = if !is_dl {
+                "preinitialized memory images require a fresh dynamically linked main module"
+            } else {
+                "preinitialized memory images cannot replace shared instance-group memory"
+            };
+            return Err(WasiThreadError::LinkError(Arc::new(
+                super::linker::LinkError::PreinitializedMemoryImage(reason.to_string()),
+            )));
+        }
         if is_dl {
             let linker = match parent_linker_and_ctx {
                 Some((linker, ctx)) => linker.create_instance_group(ctx, &mut store, &mut func_env),
@@ -502,15 +715,19 @@ impl WasiEnv {
                     };
 
                     // TODO: make stack size configurable
-                    Linker::new(
-                        engine,
-                        &module,
-                        &mut store,
-                        memory,
-                        &mut func_env,
-                        8 * 1024 * 1024,
-                        &ld_library_path,
-                    )
+                    {
+                        Linker::new(
+                            engine,
+                            &module,
+                            &mut store,
+                            memory,
+                            &mut func_env,
+                            8 * 1024 * 1024,
+                            &ld_library_path,
+                            preinitialized_memory_image,
+                            fresh_zeroed_memory,
+                        )
+                    }
                 }
             };
 
@@ -539,8 +756,7 @@ impl WasiEnv {
             import_object.define("env", "memory", memory);
         }
         let runtime = func_env.data(&store).runtime.clone();
-        let additional_imports = runtime
-            .additional_imports(&module, &mut store)
+        let additional_imports = { runtime.additional_imports(&module, &mut store) }
             .map_err(|err| WasiThreadError::AdditionalImportCreationFailed(Arc::new(err)))?;
 
         for ((namespace, name), value) in &additional_imports {
@@ -564,7 +780,7 @@ impl WasiEnv {
             });
 
         // Construct the instance.
-        let instance = match Instance::new(&mut store, &module, &import_object) {
+        let instance = match { Instance::new(&mut store, &module, &import_object) } {
             Ok(a) => a,
             Err(err) => {
                 tracing::error!(
@@ -579,16 +795,14 @@ impl WasiEnv {
             }
         };
 
-        runtime
-            .configure_new_instance(&module, &mut store, &instance, imported_memory.as_ref())
-            .map_err(|err| WasiThreadError::AdditionalImportCreationFailed(Arc::new(err)))?;
+        {
+            runtime.configure_new_instance(&module, &mut store, &instance, imported_memory.as_ref())
+        }
+        .map_err(|err| WasiThreadError::AdditionalImportCreationFailed(Arc::new(err)))?;
 
         let handles = match imported_memory {
-            Some(memory) => WasiModuleTreeHandles::Static(WasiModuleInstanceHandles::new(
-                memory,
-                &store,
-                instance.clone(),
-                None,
+            Some(memory) => Ok(WasiModuleTreeHandles::Static(
+                WasiModuleInstanceHandles::new(memory, &store, instance.clone(), None),
             )),
             None => {
                 let exported_memory = instance
@@ -605,23 +819,22 @@ impl WasiEnv {
                     .ok_or(WasiThreadError::ExportError(ExportError::Missing(
                         "No imported or exported memory found".to_owned(),
                     )))?;
-                WasiModuleTreeHandles::Static(WasiModuleInstanceHandles::new(
-                    exported_memory,
-                    &store,
-                    instance.clone(),
-                    None,
+                Ok(WasiModuleTreeHandles::Static(
+                    WasiModuleInstanceHandles::new(exported_memory, &store, instance.clone(), None),
                 ))
             }
-        };
+        }?;
 
         // Initialize the WASI environment
-        if let Err(err) = func_env.initialize_handles_and_layout(
-            &mut store,
-            instance.clone(),
-            handles,
-            None,
-            update_layout,
-        ) {
+        if let Err(err) = {
+            func_env.initialize_handles_and_layout(
+                &mut store,
+                instance.clone(),
+                handles,
+                None,
+                update_layout,
+            )
+        } {
             tracing::error!(
                 %pid,
                 error = &err as &dyn std::error::Error,
@@ -635,7 +848,7 @@ impl WasiEnv {
 
         // If this module exports an _initialize function, run that first.
         if call_initialize && let Ok(initialize) = instance.exports.get_function("_initialize") {
-            let initialize_result = initialize.call(&mut store, &[]);
+            let initialize_result = { initialize.call(&mut store, &[]) };
             if let Err(err) = initialize_result {
                 func_env
                     .data(&store)
@@ -796,11 +1009,13 @@ impl WasiEnv {
                 }
             }
 
+            let mut processed_guest_signal = false;
             for signal in signals {
                 // Skip over Sigwakeup, which is host-side-only
                 if matches!(signal, Signal::Sigwakeup) {
                     continue;
                 }
+                processed_guest_signal = true;
 
                 tracing::trace!(
                     pid=%ctx.data().pid(),
@@ -836,7 +1051,7 @@ impl WasiEnv {
                     "signal processed",
                 );
             }
-            Ok(true)
+            Ok(processed_guest_signal)
         } else {
             tracing::trace!("no signal handler");
             Ok(false)
@@ -915,13 +1130,10 @@ impl WasiEnv {
     #[doc(hidden)]
     pub(crate) fn swap_inner(&mut self, other: &mut Self) {
         std::mem::swap(&mut self.inner, &mut other.inner);
-    }
-
-    /// Helper function to ensure the module isn't dynamically linked, needed since
-    /// we only support a subset of WASIX functionality for dynamically linked modules.
-    /// Specifically, anything that requires asyncify is not supported right now.
-    pub(crate) fn ensure_static_module(&self) -> Result<(), ()> {
-        self.inner.get().unwrap().ensure_static_module()
+        std::mem::swap(
+            &mut self.current_task_wasm_owner,
+            &mut other.current_task_wasm_owner,
+        );
     }
 
     /// Tries to clone the instance from this environment, but only if it's a static
@@ -1259,6 +1471,8 @@ impl WasiEnv {
     pub fn on_exit(&self, process_exit_code: Option<ExitCode>) -> BoxFuture<'static, ()> {
         const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+        if process_exit_code.is_some() {}
+
         // If snap-shooting is enabled then we should record an event that the thread has exited.
         #[cfg(feature = "journal")]
         if self.should_journal() && self.has_active_journal() {
@@ -1346,5 +1560,580 @@ impl WasiEnv {
                 self.state.args.lock().unwrap()[0] = exec_name;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmer::Engine;
+
+    fn enter_tokio_runtime() -> Option<tokio::runtime::Runtime> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            )
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    #[test]
+    fn repeated_reinit_uses_fresh_registered_epoch_and_plateaus_counts() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-reinit-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let mut previous_pid = env.pid();
+
+        for _ in 0..8 {
+            env.process.terminate(Errno::Success.into());
+            env.reinit().unwrap();
+
+            assert_ne!(env.pid(), previous_pid);
+            previous_pid = env.pid();
+            assert_eq!(plane.registered_process_count(), 1);
+            assert_eq!(plane.active_task_count(), 1);
+            assert_eq!(env.owned_handles.len(), 1);
+            assert_eq!(env.process.active_threads(), 1);
+            assert_eq!(env.process.all_threads(), vec![env.tid()]);
+            let registered = plane.get_process(env.pid()).unwrap();
+            assert!(registered.same_identity(&env.process));
+        }
+
+        env.process.terminate(Errno::Success.into());
+        plane.retire_process_epoch(&env.process).unwrap();
+        env.thread.retire_task_registration();
+        env.owned_handles.clear();
+        assert_eq!(plane.registered_process_count(), 0);
+        assert_eq!(plane.active_task_count(), 0);
+    }
+
+    #[test]
+    fn repeated_child_construction_keeps_main_handle_owned_by_child() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let env = WasiEnv::builder("child-handle-plateau-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let baseline_handles = env.owned_handles.len();
+        let baseline_tasks = plane.active_task_count();
+        let baseline_processes = plane.registered_process_count();
+
+        for _ in 0..32 {
+            let (child_env, construction_handle, registration) = env.fork_guarded().unwrap();
+            assert_eq!(env.owned_handles.len(), baseline_handles);
+            assert_eq!(child_env.owned_handles.len(), 1);
+            assert_eq!(plane.active_task_count(), baseline_tasks + 1);
+            assert_eq!(plane.registered_process_count(), baseline_processes);
+
+            // Aborting an unpublished launch drops the child-owned clone; the
+            // parent never becomes a lifetime owner for the child main task.
+            drop(registration);
+            drop(construction_handle);
+            drop(child_env);
+            assert_eq!(env.owned_handles.len(), baseline_handles);
+            assert_eq!(plane.active_task_count(), baseline_tasks);
+            assert_eq!(plane.registered_process_count(), baseline_processes);
+            assert_eq!(env.process.lock().pending_child_publications, 0);
+        }
+    }
+
+    #[test]
+    fn reinit_rejects_a_running_epoch_without_mutation() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-running-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let pid = env.pid();
+        let error = env.reinit().unwrap_err();
+
+        assert!(matches!(
+            error,
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessStillRunning {
+                pid: running_pid
+            }) if running_pid == pid.raw()
+        ));
+        assert_eq!(env.pid(), pid);
+        assert_eq!(env.control_plane.registered_process_count(), 1);
+        assert_eq!(env.control_plane.active_task_count(), 1);
+        assert!(!env.process.lock().retiring);
+    }
+
+    #[test]
+    fn reinit_requires_terminal_status_and_execution_quiescence() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-execution-lease-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let old_pid = env.pid();
+        let lease = env.process.acquire_execution_lease().unwrap();
+        env.process.terminate(Errno::Success.into());
+
+        assert_eq!(
+            env.reinit().unwrap_err(),
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessStillRunning {
+                pid: old_pid.raw(),
+            })
+        );
+        assert_eq!(env.pid(), old_pid);
+        assert!(!env.process.lock().retiring);
+        assert!(plane.get_process(old_pid).is_some());
+
+        drop(lease);
+        env.reinit().unwrap();
+        assert_ne!(env.pid(), old_pid);
+        assert!(plane.get_process(old_pid).is_none());
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+    }
+
+    #[test]
+    fn reinit_rejects_live_background_thread_without_mutating_epoch() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-live-thread-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let pid = env.pid();
+        let background = env
+            .process
+            .new_thread(
+                WasiMemoryLayout::default(),
+                ThreadStartType::ThreadSpawn { start_ptr: 0 },
+            )
+            .unwrap();
+        env.process.terminate(Errno::Success.into());
+
+        let error = env.reinit().unwrap_err();
+        assert_eq!(
+            error,
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessHasLiveThreads {
+                pid: pid.raw(),
+                count: 1,
+            })
+        );
+        assert_eq!(env.pid(), pid);
+        assert_eq!(env.process.active_threads(), 2);
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 2);
+        assert!(!env.process.lock().retiring);
+
+        drop(background);
+        env.reinit().unwrap();
+        assert_ne!(env.pid(), pid);
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+    }
+
+    #[test]
+    fn reinit_rejects_live_child_then_reaps_finished_child_exactly() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-live-child-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let parent_pid = env.pid();
+        let (child, child_main, mut child_registration) = plane
+            .new_child_process_with_main_thread_guarded(
+                &env.process,
+                ModuleHash::random(),
+                WasiMemoryLayout::default(),
+            )
+            .unwrap();
+        child_registration.commit_child().unwrap();
+        child_registration.complete_child_launch(env.tasks());
+        let child_pid = child.pid();
+        env.process.terminate(Errno::Success.into());
+
+        let error = env.reinit().unwrap_err();
+        assert_eq!(
+            error,
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessHasLiveChildren {
+                pid: parent_pid.raw(),
+                count: 1,
+            })
+        );
+        assert_eq!(env.pid(), parent_pid);
+        assert_eq!(env.process.lock().children.len(), 1);
+        assert_eq!(plane.registered_process_count(), 2);
+        assert_eq!(plane.active_task_count(), 2);
+        assert!(!env.process.lock().retiring);
+
+        child.terminate(Errno::Success.into());
+        drop(child_main);
+        env.reinit().unwrap();
+        assert_ne!(env.pid(), parent_pid);
+        assert!(plane.get_process(child_pid).is_none());
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+    }
+
+    #[test]
+    fn reinit_cannot_cross_inflight_child_publication() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-pending-child-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let parent_pid = env.pid();
+        let (child_env, child_handle, child_registration) = env.fork_guarded().unwrap();
+        env.process.terminate(Errno::Success.into());
+
+        let error = env.reinit().unwrap_err();
+        assert_eq!(
+            error,
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessHasLiveChildren {
+                pid: parent_pid.raw(),
+                count: 1,
+            })
+        );
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 2);
+        assert!(!env.process.lock().retiring);
+
+        drop(child_registration);
+        drop(child_handle);
+        drop(child_env);
+        env.reinit().unwrap();
+        assert_ne!(env.pid(), parent_pid);
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+    }
+
+    #[test]
+    fn sealed_epoch_is_terminal_after_later_reset_failure() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-terminal-reset-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let pid = env.pid();
+        env.process.terminate(Errno::Success.into());
+        assert!(env.process.begin_epoch_retirement().unwrap().is_empty());
+
+        let error = env.reinit().unwrap_err();
+        assert_eq!(
+            error,
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessRetiring {
+                pid: pid.raw(),
+            })
+        );
+        assert_eq!(env.pid(), pid);
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+
+        plane.retire_process_epoch(&env.process).unwrap();
+        env.process.retire_epoch_task_registrations();
+        env.owned_handles.clear();
+    }
+
+    #[test]
+    fn public_fork_publishes_and_adopts_before_releasing_parent_permit() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("public-fork-adoption-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let (child_env, child_handle) = env.fork().unwrap();
+        let child_pid = child_env.pid();
+
+        assert!(
+            env.process
+                .lock()
+                .children
+                .iter()
+                .any(|child| child.same_identity(&child_env.process))
+        );
+        assert!(
+            plane
+                .get_process(child_pid)
+                .unwrap()
+                .same_identity(&child_env.process)
+        );
+        assert_eq!(plane.registered_process_count(), 2);
+        assert_eq!(plane.active_task_count(), 2);
+
+        child_env.process.terminate(Errno::Success.into());
+        drop(child_handle);
+        env.process.terminate(Errno::Success.into());
+        env.reinit().unwrap();
+        assert!(plane.get_process(child_pid).is_none());
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+    }
+
+    #[test]
+    fn reinit_recursively_retires_finished_grandchildren() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-grandchild-retirement-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let (child_env, child_handle) = env.fork().unwrap();
+        let child_pid = child_env.pid();
+        let (grandchild_env, grandchild_handle) = child_env.fork().unwrap();
+        let grandchild_pid = grandchild_env.pid();
+
+        grandchild_env.process.terminate(Errno::Success.into());
+        drop(grandchild_handle);
+        child_env.process.terminate(Errno::Success.into());
+        drop(child_handle);
+        env.process.terminate(Errno::Success.into());
+
+        env.reinit().unwrap();
+        assert!(plane.get_process(child_pid).is_none());
+        assert!(plane.get_process(grandchild_pid).is_none());
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+        assert!(env.process.lock().children.is_empty());
+    }
+
+    #[test]
+    fn descendant_validation_failure_seals_no_process_in_tree() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-tree-validation-transaction-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let (child_env, child_handle) = env.fork().unwrap();
+        let (grandchild_env, grandchild_handle) = child_env.fork().unwrap();
+
+        child_env.process.terminate(Errno::Success.into());
+        env.process.terminate(Errno::Success.into());
+        assert!(matches!(
+            env.reinit().unwrap_err(),
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessHasLiveChildren {
+                count: 1,
+                ..
+            })
+        ));
+        assert!(!env.process.lock().retiring);
+        assert!(!child_env.process.lock().retiring);
+        assert!(!grandchild_env.process.lock().retiring);
+
+        grandchild_env.process.terminate(Errno::Success.into());
+        drop(grandchild_handle);
+        drop(child_handle);
+        env.reinit().unwrap();
+        assert_eq!(env.control_plane.registered_process_count(), 1);
+        assert_eq!(env.control_plane.active_task_count(), 1);
+    }
+
+    #[test]
+    fn stale_environment_cannot_fork_or_start_threads_after_reinit() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-stale-epoch-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let stale = env.clone();
+        let stale_pid = stale.pid();
+        let plane = env.control_plane.clone();
+
+        env.process.terminate(Errno::Success.into());
+        env.reinit().unwrap();
+        assert_ne!(env.pid(), stale_pid);
+
+        assert_eq!(
+            stale.fork().unwrap_err(),
+            ControlPlaneError::ProcessRetiring {
+                pid: stale_pid.raw(),
+            }
+        );
+        assert_eq!(
+            stale
+                .process
+                .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+                .unwrap_err(),
+            ControlPlaneError::ProcessRetiring {
+                pid: stale_pid.raw(),
+            }
+        );
+        assert_eq!(plane.registered_process_count(), 1);
+        assert_eq!(plane.active_task_count(), 1);
+        assert!(plane.get_process(stale_pid).is_none());
+        assert!(stale.process.lock().children.is_empty());
+        assert_eq!(stale.process.lock().pending_child_publications, 0);
+    }
+
+    #[test]
+    fn retargeted_thread_clone_drops_calling_thread_execution_ownership() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("thread-clone-ownership-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let owner = Arc::new(());
+        let main = env.thread.clone();
+        env.bind_pending_task_wasm_execution(&main, &owner);
+        let deferred = env.acquire_parent_execution_guard().unwrap();
+        env.deferred_parent_execution = Some(deferred);
+        assert_eq!(env.process.lock().execution_leases, 1);
+
+        let spawned = env
+            .process
+            .new_thread(
+                WasiMemoryLayout::default(),
+                ThreadStartType::ThreadSpawn { start_ptr: 0 },
+            )
+            .unwrap();
+        let spawned_thread = spawned.as_thread();
+        let cloned =
+            env.clone_for_thread_spawn(spawned_thread.clone(), WasiMemoryLayout::default());
+        assert!(cloned.thread.same_identity(&spawned_thread));
+        assert!(cloned.deferred_parent_execution.is_none());
+        assert!(cloned.current_task_wasm_owner.upgrade().is_none());
+        assert!(cloned.vfork.is_none());
+        assert!(env.deferred_parent_execution.is_some());
+        assert_eq!(env.process.lock().execution_leases, 1);
+
+        let deferred = env.deferred_parent_execution.take().unwrap();
+        env.restore_parent_execution_guard(deferred);
+        assert_eq!(env.process.lock().execution_leases, 0);
+        drop(spawned);
+    }
+
+    #[test]
+    fn swap_inner_uses_exact_physical_owner_for_immediate_and_deferred_restore() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+
+        // Ordinary vfork restore returns to the same physical TaskWasm owner,
+        // so the supplemental parent lease is consumed immediately.
+        {
+            let mut current = WasiEnv::builder("ordinary-vfork-owner-test")
+                .engine(Engine::default())
+                .build()
+                .unwrap();
+            let parent_process = current.process.clone();
+            let parent_thread = current.thread.clone();
+            let owner = Arc::new(());
+            current.bind_pending_task_wasm_execution(&parent_thread, &owner);
+            let supplemental = current.acquire_parent_execution_guard().unwrap();
+            let (mut stored, _child_handle, mut registration) = current.fork_guarded().unwrap();
+            registration.commit_child().unwrap();
+            registration.complete_child_launch(current.tasks());
+
+            stored.swap_inner(&mut current);
+            std::mem::swap(&mut current, &mut stored);
+            assert!(!current.process.same_identity(&stored.process));
+            stored.swap_inner(&mut current);
+            std::mem::swap(&mut current, &mut stored);
+            assert!(current.process.same_identity(&parent_process));
+            current.restore_parent_execution_guard(supplemental);
+            assert!(current.deferred_parent_execution.is_none());
+            assert_eq!(parent_process.lock().execution_leases, 0);
+        }
+
+        // A child successor has a different physical owner. Restoration must
+        // retain exactly one parent lease and transfer it to a later exact
+        // parent continuation before releasing it.
+        {
+            let mut current = WasiEnv::builder("deferred-vfork-owner-test")
+                .engine(Engine::default())
+                .build()
+                .unwrap();
+            let parent_process = current.process.clone();
+            let parent_thread = current.thread.clone();
+            let predecessor = Arc::new(());
+            current.bind_pending_task_wasm_execution(&parent_thread, &predecessor);
+            let supplemental = current.acquire_parent_execution_guard().unwrap();
+            let (mut stored, _child_handle, mut registration) = current.fork_guarded().unwrap();
+            registration.commit_child().unwrap();
+            registration.complete_child_launch(current.tasks());
+
+            stored.swap_inner(&mut current);
+            std::mem::swap(&mut current, &mut stored);
+            drop(predecessor);
+            let child_successor = Arc::new(());
+            let child_thread = current.thread.clone();
+            current.bind_pending_task_wasm_execution(&child_thread, &child_successor);
+
+            stored.swap_inner(&mut current);
+            std::mem::swap(&mut current, &mut stored);
+            current.restore_parent_execution_guard(supplemental);
+            assert!(current.deferred_parent_execution.is_some());
+            assert_eq!(parent_process.lock().execution_leases, 1);
+
+            let mut parent_successor = current.take_for_same_thread_continuation();
+            assert!(current.deferred_parent_execution.is_none());
+            let successor_identity = Arc::new(());
+            let successor_lease = parent_process.acquire_execution_lease().unwrap();
+            parent_successor.bind_pending_task_wasm_execution(&parent_thread, &successor_identity);
+            let deferred = parent_successor.deferred_parent_execution.take().unwrap();
+            assert!(deferred.try_handoff_to_accepted_task_wasm(&parent_process, &parent_thread));
+            assert_eq!(parent_process.lock().execution_leases, 1);
+            drop(successor_lease);
+            assert_eq!(parent_process.lock().execution_leases, 0);
+            drop(child_successor);
+        }
+    }
+
+    #[test]
+    fn post_seal_main_thread_admission_failure_is_terminal_and_leak_free() {
+        let runtime = enter_tokio_runtime();
+        let _runtime_guard = runtime.as_ref().map(|runtime| runtime.enter());
+        let mut env = WasiEnv::builder("dcgi-post-seal-admission-test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let plane = env.control_plane.clone();
+        let old_pid = env.pid();
+        env.process.terminate(Errno::Success.into());
+        plane.fail_next_task_admission();
+
+        assert_eq!(
+            env.reinit().unwrap_err(),
+            WasiStateCreationError::ControlPlane(ControlPlaneError::TaskLimitReached {
+                max: usize::MAX,
+            })
+        );
+        assert_eq!(env.pid(), old_pid);
+        assert!(env.process.lock().retiring);
+        assert!(plane.get_process(old_pid).is_none());
+        assert_eq!(plane.registered_process_count(), 0);
+        assert_eq!(plane.active_task_count(), 0);
+
+        assert_eq!(
+            env.reinit().unwrap_err(),
+            WasiStateCreationError::ControlPlane(ControlPlaneError::ProcessRetiring {
+                pid: old_pid.raw(),
+            })
+        );
+        assert_eq!(plane.registered_process_count(), 0);
+        assert_eq!(plane.active_task_count(), 0);
     }
 }

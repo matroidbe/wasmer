@@ -1,5 +1,5 @@
 use super::{
-    control_plane::TaskCountGuard,
+    control_plane::{ControlPlaneError, TaskCountGuard},
     task_join_handle::{OwnedTaskStatus, TaskJoinHandle},
 };
 use crate::{
@@ -247,7 +247,7 @@ struct WasiThreadState {
 
     // Registers the task termination with the ControlPlane on drop.
     // Never accessed, since it's a drop guard.
-    _task_count_guard: TaskCountGuard,
+    task_count_guard: Mutex<Option<TaskCountGuard>>,
 }
 
 static NO_MORE_BYTES: [u8; 0] = [0u8; 0];
@@ -273,7 +273,7 @@ impl WasiThread {
                 #[cfg(feature = "journal")]
                 check_pointing: AtomicBool::new(false),
                 deep_sleeping: AtomicBool::new(false),
-                _task_count_guard: guard,
+                task_count_guard: Mutex::new(Some(guard)),
             }),
             layout,
             start,
@@ -289,6 +289,17 @@ impl WasiThread {
     /// Returns the thread ID
     pub fn tid(&self) -> WasiThreadId {
         self.state.id
+    }
+
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// Releases this thread's control-plane task reservation exactly once.
+    /// Reusable environments use this when retiring an old execution epoch
+    /// whose thread value may still be referenced by an instance handle.
+    pub(crate) fn retire_task_registration(&self) -> bool {
+        self.state.task_count_guard.lock().unwrap().take().is_some()
     }
 
     /// Returns true if this thread is the main thread
@@ -594,13 +605,28 @@ impl WasiThreadHandle {
 
 impl Drop for WasiThreadHandleProtected {
     fn drop(&mut self) {
+        // The handle, not observational WasiThread clones, owns execution
+        // admission. Releasing the last handle must return the task slot even
+        // when an environment snapshot still references the thread state.
+        self.thread.retire_task_registration();
         let id = self.thread.tid();
         if let Some(inner) = Weak::upgrade(&self.inner) {
             let mut inner = inner.0.lock().unwrap();
-            if let Some(ctrl) = inner.threads.remove(&id) {
+            let owns_slot = inner
+                .threads
+                .get(&id)
+                .is_some_and(|current| current.same_identity(&self.thread));
+            if owns_slot {
+                let ctrl = inner
+                    .threads
+                    .remove(&id)
+                    .expect("thread identity was checked under the same lock");
                 ctrl.set_status_finished(Ok(Errno::Success.into()));
+                inner.thread_count = inner
+                    .thread_count
+                    .checked_sub(1)
+                    .expect("process thread count underflow");
             }
-            inner.thread_count -= 1;
         }
     }
 }
@@ -635,6 +661,10 @@ pub enum WasiThreadError {
     /// This will happen if WASM is running in a thread has not been created by the spawn_wasm call
     #[error("WASM context is invalid")]
     InvalidWasmContext,
+    #[error("Process lifecycle rejected the task - {0}")]
+    ProcessLifecycle(ControlPlaneError),
+    #[error("Failed to capture WASIX store snapshot - {0}")]
+    StoreSnapshotCaptureFailed(crate::StoreSnapshotCaptureError),
 }
 
 impl From<WasiThreadError> for Errno {
@@ -649,6 +679,8 @@ impl From<WasiThreadError> for Errno {
             WasiThreadError::InstanceCreateFailed(_) => Errno::Noexec,
             WasiThreadError::InitFailed(_) => Errno::Noexec,
             WasiThreadError::InvalidWasmContext => Errno::Noexec,
+            WasiThreadError::ProcessLifecycle(_) => Errno::Perm,
+            WasiThreadError::StoreSnapshotCaptureFailed(_) => Errno::Noexec,
         }
     }
 }

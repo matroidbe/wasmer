@@ -4,7 +4,7 @@ pub mod tokio;
 
 use std::ops::Deref;
 use std::task::{Context, Poll};
-use std::{pin::Pin, time::Duration};
+use std::{pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use derive_more::Debug;
@@ -17,7 +17,13 @@ use wasmer_wasix_types::wasi::{Errno, ExitCode};
 
 use crate::syscalls::AsyncifyFuture;
 use crate::{StoreSnapshot, WasiEnv, WasiFunctionEnv, WasiThread, capture_store_snapshot};
-use crate::{os::task::thread::WasiThreadError, state::Linker};
+use crate::{
+    os::task::{
+        process::{WasiProcessExecutionLease, WasiProcessStartGate},
+        thread::WasiThreadError,
+    },
+    state::{Linker, PreinitializedMemoryImageMode},
+};
 
 pub use virtual_mio::waker::*;
 
@@ -49,15 +55,157 @@ pub enum SpawnMemoryTypeOrStore {
     StoreAndMemory(wasmer::Store, Option<wasmer::Memory>),
 }
 
-pub type WasmResumeTask = dyn FnOnce(WasiFunctionEnv, Store, Bytes) + Send + 'static;
+pub type WasmResumeTask = dyn FnOnce(WasiFunctionEnv, Store, Bytes, Option<TaskWasmAcceptedExecutionGuard>)
+    + Send
+    + 'static;
 
 pub type WasmResumeTrigger = dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Bytes, ExitCode>> + Send + 'static>>
     + Send
     + Sync;
 
+/// Fail-closed ownership for a `TaskWasm` that has not entered its accepted
+/// run callback yet.
+///
+/// Memory construction, Wasmer instantiation, async trigger polling, and the
+/// blocking worker queue all happen before the callback owns execution. If
+/// any of those stages drops the task, this guard terminalizes the exact WASI
+/// thread before releasing the process-quiescence lease. The only successful
+/// disarm boundary is [`Self::accept_callback`], invoked from inside the
+/// worker callback immediately before calling `TaskWasmRun`.
+#[derive(Debug)]
+#[must_use = "dropping pending TaskWasm execution terminalizes its thread"]
+pub struct TaskWasmExecutionGuard {
+    thread: WasiThread,
+    lease: Option<WasiProcessExecutionLease>,
+    owner_identity: Arc<()>,
+}
+
+impl TaskWasmExecutionGuard {
+    fn new(thread: WasiThread, lease: WasiProcessExecutionLease) -> Self {
+        Self {
+            thread,
+            lease: Some(lease),
+            owner_identity: Arc::new(()),
+        }
+    }
+
+    /// Transfers responsibility to an accepted `TaskWasmRun` callback.
+    ///
+    /// Task-manager implementations must call this only from within the
+    /// worker closure, after every fallible pre-run stage has completed and
+    /// immediately before invoking the callback. The callback must publish a
+    /// terminal thread status or acquire an accepted successor lease before
+    /// the returned guard is dropped.
+    fn into_accepted_callback(mut self) -> TaskWasmAcceptedExecutionGuard {
+        TaskWasmAcceptedExecutionGuard {
+            thread: self.thread.clone(),
+            lease: self.lease.take(),
+            owner_identity: Arc::clone(&self.owner_identity),
+        }
+    }
+
+    fn bind_pending_owner(&self, env: &mut WasiEnv) {
+        env.bind_pending_task_wasm_execution(&self.thread, &self.owner_identity);
+    }
+
+    /// Accepts this callback only if [`TaskWasm::new`] bound this exact guard's
+    /// unforgeable identity to the physical instance in `env`.
+    ///
+    /// Every [`VirtualTaskManager`] implementation must invoke this from the
+    /// accepted worker closure after all fallible setup and immediately before
+    /// constructing [`TaskWasmRunProperties`]. The exact-token assertion and
+    /// private raw conversion make alternate task managers follow the same
+    /// vfork ownership contract as the built-in Tokio implementation.
+    pub fn accept_callback(self, env: &mut WasiEnv) -> TaskWasmAcceptedExecutionGuard {
+        let accepted = self.into_accepted_callback();
+        env.accept_task_wasm_execution(&accepted);
+        accepted
+    }
+}
+
+impl Drop for TaskWasmExecutionGuard {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        if self.thread.try_join().is_none() {
+            self.thread
+                .set_status_finished(Err(crate::RuntimeError::new(
+                    "TaskWasm execution canceled before callback acceptance",
+                )
+                .into()));
+        }
+        // Exact-thread terminal status must happen-before process quiescence.
+        drop(lease);
+    }
+}
+
+/// Fail-closed ownership after a `TaskWasm` callback has been admitted.
+///
+/// Arbitrary callback code may panic or abandon its properties. Keeping the
+/// exact thread beside the process lease makes that path safe by construction:
+/// dropping an armed guard publishes terminal thread status before releasing
+/// process quiescence. A deep-sleep continuation can disarm it only through
+/// [`Self::admit_successor`], which performs successor admission itself and
+/// releases the predecessor lease only after admission returns successfully.
+#[derive(Debug)]
+#[must_use = "dropping accepted TaskWasm execution terminalizes its thread"]
+pub struct TaskWasmAcceptedExecutionGuard {
+    thread: WasiThread,
+    lease: Option<WasiProcessExecutionLease>,
+    owner_identity: Arc<()>,
+}
+
+impl TaskWasmAcceptedExecutionGuard {
+    pub(crate) fn thread(&self) -> &WasiThread {
+        &self.thread
+    }
+
+    pub(crate) fn owner_identity(&self) -> &Arc<()> {
+        &self.owner_identity
+    }
+
+    fn admit_successor<T, E>(mut self, admission: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let accepted = admission()?;
+        // `admission` constructed and transferred the successor TaskWasm,
+        // whose pending guard acquired its lease in TaskWasm::new. Taking the
+        // predecessor lease only after Ok makes successor-before-predecessor
+        // ordering structural, including unwinding inside `admission`.
+        let lease = self
+            .lease
+            .take()
+            .expect("accepted TaskWasm execution handed off twice");
+        drop(lease);
+        Ok(accepted)
+    }
+}
+
+impl Drop for TaskWasmAcceptedExecutionGuard {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        if self.thread.try_join().is_none() {
+            self.thread
+                .set_status_finished(Err(crate::RuntimeError::new(
+                    "TaskWasm callback ended without terminal status or an accepted successor",
+                )
+                .into()));
+        }
+        // Exact-thread terminal status must happen-before process quiescence.
+        drop(lease);
+    }
+}
+
 /// The properties passed to the task
 #[derive(derive_more::Debug)]
 pub struct TaskWasmRunProperties {
+    /// Accepted execution ownership. It is deliberately the first field so
+    /// abandoning the complete properties value terminalizes before dropping
+    /// the environment's owning handles. Callbacks that move it out retain
+    /// the same fail-closed guarantee through the guard's own destructor.
+    #[debug(ignore)]
+    pub execution_guard: Option<TaskWasmAcceptedExecutionGuard>,
     pub ctx: WasiFunctionEnv,
     pub store: Store,
     /// The result of the asynchronous trigger serialized into bytes using the bincode serializer
@@ -94,6 +242,15 @@ pub type TaskWasmRecycle = dyn FnOnce(TaskWasmRecycleProperties) + Send + 'stati
 
 /// Represents a WASM task that will be executed on a dedicated thread
 pub struct TaskWasm<'a> {
+    /// Held fail-closed from construction through every pre-callback stage.
+    /// This is deliberately the first field so abandoning the whole task
+    /// terminalizes before its environment can drop owning thread handles.
+    /// Task managers disarm it only from inside the accepted run callback.
+    pub execution_lease:
+        Result<TaskWasmExecutionGuard, crate::os::task::control_plane::ControlPlaneError>,
+    /// Immutable proof that child publication committed before construction;
+    /// Wasmer instantiation itself may execute guest start functions.
+    pub(crate) start_gate: WasiProcessStartGate,
     pub run: Box<TaskWasmRun>,
     pub recycle: Option<Box<TaskWasmRecycle>>,
     pub env: WasiEnv,
@@ -103,17 +260,36 @@ pub struct TaskWasm<'a> {
     pub trigger: Option<Box<WasmResumeTrigger>>,
     pub update_layout: bool,
     pub call_initialize: bool,
+    pub preinitialized_memory_image: Option<PreinitializedMemoryImageMode>,
     pub pre_run: Option<Box<TaskWasmPreRun>>,
 }
 
 impl<'a> TaskWasm<'a> {
     pub fn new(
         run: Box<TaskWasmRun>,
-        env: WasiEnv,
+        mut env: WasiEnv,
         module: Module,
         update_layout: bool,
         call_initialize: bool,
     ) -> Self {
+        let execution_lease = if env.process.guest_start_is_committed() {
+            env.process
+                .acquire_execution_lease()
+                .map(|lease| TaskWasmExecutionGuard::new(env.thread.clone(), lease))
+        } else {
+            Err(
+                crate::os::task::control_plane::ControlPlaneError::ProcessNotPublished {
+                    pid: env.pid().raw(),
+                },
+            )
+        };
+        if let Ok(execution) = &execution_lease {
+            // Bind structurally in the constructor: every successfully
+            // constructed TaskWasm is ready for guest imports that may run
+            // during instantiation, independent of task-manager behavior.
+            execution.bind_pending_owner(&mut env);
+        }
+        let start_gate = env.process.start_gate();
         let shared_memory = module.imports().memories().next().map(|a| *a.ty());
         Self {
             run,
@@ -127,9 +303,23 @@ impl<'a> TaskWasm<'a> {
             trigger: None,
             update_layout,
             call_initialize,
+            preinitialized_memory_image: None,
             recycle: None,
             pre_run: None,
+            execution_lease,
+            start_gate,
         }
+    }
+
+    /// Must be called by task-manager implementations before allocating or
+    /// instantiating guest state. Keeping lifecycle failure inside TaskWasm
+    /// preserves the long-standing infallible constructor while making task
+    /// acceptance fail closed.
+    pub fn validate_lifecycle(&self) -> Result<(), WasiThreadError> {
+        self.execution_lease
+            .as_ref()
+            .map(|_| ())
+            .map_err(|err| WasiThreadError::ProcessLifecycle(err.clone()))
     }
 
     pub fn with_memory(mut self, spawn_type: SpawnType<'a>) -> Self {
@@ -161,6 +351,14 @@ impl<'a> TaskWasm<'a> {
 
     pub fn with_pre_run(mut self, pre_run: Box<TaskWasmPreRun>) -> Self {
         self.pre_run.replace(pre_run);
+        self
+    }
+
+    pub fn with_preinitialized_memory_image(
+        mut self,
+        image: PreinitializedMemoryImageMode,
+    ) -> Self {
+        self.preinitialized_memory_image = Some(image);
         self
     }
 }
@@ -199,7 +397,7 @@ pub trait VirtualTaskManager: std::fmt::Debug + Send + Sync + 'static {
                 // browser otherwise creation will fail.
                 let _ = ty.maximum.get_or_insert(wasmer_types::Pages::max_value());
 
-                let mem = Memory::new(&mut store, ty).map_err(|err| {
+                let mem = { Memory::new(&mut store, ty) }.map_err(|err| {
                     tracing::error!(
                         error = &err as &dyn std::error::Error,
                         memory_type=?ty,
@@ -210,7 +408,7 @@ pub trait VirtualTaskManager: std::fmt::Debug + Send + Sync + 'static {
                 Ok(Some(mem))
             }
             SpawnType::ShareMemory(mem, old_store) => {
-                let mem = mem.share_in_store(&old_store, store).map_err(|err| {
+                let mem = { mem.share_in_store(&old_store, store) }.map_err(|err| {
                     tracing::warn!(
                         error = &err as &dyn std::error::Error,
                         "could not clone memory",
@@ -220,7 +418,7 @@ pub trait VirtualTaskManager: std::fmt::Debug + Send + Sync + 'static {
                 Ok(Some(mem))
             }
             SpawnType::CopyMemory(mem, old_store) => {
-                let mem = mem.copy_to_store(&old_store, store).map_err(|err| {
+                let mem = { mem.copy_to_store(&old_store, store) }.map_err(|err| {
                     tracing::warn!(
                         error = &err as &dyn std::error::Error,
                         "could not copy memory",
@@ -259,6 +457,12 @@ pub trait VirtualTaskManager: std::fmt::Debug + Send + Sync + 'static {
     ///
     /// This is primarily used inside the context of a syscall and allows
     /// the transfer of things like [`wasmer::Module`] across threads.
+    /// Implementations must call [`TaskWasm::validate_lifecycle`] before any
+    /// guest memory allocation, instantiation, initialization, or execution.
+    /// From inside the accepted worker closure, after all other fallible setup,
+    /// they must convert the pending guard with
+    /// [`TaskWasmExecutionGuard::accept_callback`] against the callback's
+    /// concrete [`WasiEnv`] immediately before invoking [`TaskWasmRun`].
     fn task_wasm(&self, task: TaskWasm) -> Result<(), WasiThreadError>;
 
     /// Run a blocking operation on the thread pool.
@@ -361,6 +565,7 @@ impl dyn VirtualTaskManager {
         ctx: WasiFunctionEnv,
         mut store: Store,
         trigger: Pin<Box<AsyncifyFuture>>,
+        current_execution: Option<TaskWasmAcceptedExecutionGuard>,
     ) -> Result<(), WasiThreadError> {
         // This poller will process any signals when the main working function is idle
         struct AsyncifyPollerOwned {
@@ -384,60 +589,70 @@ impl dyn VirtualTaskManager {
             }
         }
 
-        let snapshot = capture_store_snapshot(&mut store.as_store_mut());
-        let env = ctx.data(&store);
-        let env_inner = env.inner();
-        let handles = env_inner
-            .static_module_instance_handles()
-            .ok_or(WasiThreadError::Unsupported)?;
-        let module = handles.module_clone();
-        let memory = handles.memory_clone();
+        let snapshot = capture_store_snapshot(&mut store.as_store_mut())
+            .map_err(WasiThreadError::StoreSnapshotCaptureFailed)?;
+        let env = ctx.data_mut(&mut store);
+        let (module, memory) = {
+            let env_inner = env.inner();
+            let handles = env_inner
+                .static_module_instance_handles()
+                .ok_or(WasiThreadError::Unsupported)?;
+            (handles.module_clone(), handles.memory_clone())
+        };
         let thread = env.thread.clone();
-        let env = env.clone();
+        let observer_env = env.clone();
+        let continuation_env = env.take_for_same_thread_continuation();
 
         let thread_inner = thread.clone();
-        self.task_wasm(
-            TaskWasm::new(
-                Box::new(move |props| {
-                    let result = props
-                        .trigger_result
-                        .expect("If there is no result then its likely the trigger did not run");
-                    let result = match result {
-                        Ok(r) => r,
-                        Err(exit_code) => {
-                            thread.set_status_finished(Ok(exit_code));
-                            return;
-                        }
-                    };
-                    task(props.ctx, props.store, result)
-                }),
-                env.clone(),
-                module,
-                false,
-                false,
-            )
-            .with_memory(SpawnType::ShareMemory(memory, store.as_store_ref()))
-            .with_globals(snapshot)
-            .with_trigger(Box::new(move || {
-                Box::pin(async move {
-                    let mut poller = AsyncifyPollerOwned {
-                        thread: thread_inner,
-                        trigger,
-                    };
-                    let res = Pin::new(&mut poller).await;
-                    let res = match res {
-                        Ok(res) => res,
-                        Err(exit_code) => {
-                            env.thread.set_status_finished(Ok(exit_code));
-                            return Err(exit_code);
-                        }
-                    };
+        let admit_successor = || {
+            self.task_wasm(
+                TaskWasm::new(
+                    Box::new(move |mut props| {
+                        let result = props.trigger_result.expect(
+                            "If there is no result then its likely the trigger did not run",
+                        );
+                        let result = match result {
+                            Ok(r) => r,
+                            Err(exit_code) => {
+                                thread.set_status_finished(Ok(exit_code));
+                                return;
+                            }
+                        };
+                        task(props.ctx, props.store, result, props.execution_guard.take())
+                    }),
+                    continuation_env,
+                    module,
+                    false,
+                    false,
+                )
+                .with_memory(SpawnType::ShareMemory(memory, store.as_store_ref()))
+                .with_globals(snapshot)
+                .with_trigger(Box::new(move || {
+                    Box::pin(async move {
+                        let mut poller = AsyncifyPollerOwned {
+                            thread: thread_inner,
+                            trigger,
+                        };
+                        let res = Pin::new(&mut poller).await;
+                        let res = match res {
+                            Ok(res) => res,
+                            Err(exit_code) => {
+                                observer_env.thread.set_status_finished(Ok(exit_code));
+                                return Err(exit_code);
+                            }
+                        };
 
-                    tracing::trace!("deep sleep woken - res.len={}", res.len());
-                    Ok(res)
-                })
-            })),
-        )
+                        tracing::trace!("deep sleep woken - res.len={}", res.len());
+                        Ok(res)
+                    })
+                })),
+            )
+        };
+
+        match current_execution {
+            Some(execution) => execution.admit_successor(admit_successor),
+            None => admit_successor(),
+        }
     }
 }
 
@@ -502,5 +717,158 @@ where
         .unwrap();
 
         Box::new(receiver.map_err(|e| Box::new(e).into()))
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use wasmer_types::ModuleHash;
+    use wasmer_wasix_types::wasi::Errno;
+
+    use crate::{WasiControlPlane, os::task::thread::WasiMemoryLayout};
+
+    use super::{TaskWasmAcceptedExecutionGuard, TaskWasmExecutionGuard};
+
+    fn pending_execution() -> (
+        crate::WasiProcess,
+        crate::WasiThreadHandle,
+        TaskWasmExecutionGuard,
+    ) {
+        let plane = WasiControlPlane::default();
+        let (process, handle) = plane
+            .new_process_with_main_thread(ModuleHash::random(), WasiMemoryLayout::default())
+            .unwrap();
+        let lease = process.acquire_execution_lease().unwrap();
+        let guard = TaskWasmExecutionGuard::new(handle.as_thread(), lease);
+        (process, handle, guard)
+    }
+
+    fn accepted_execution() -> (
+        crate::WasiProcess,
+        crate::WasiThreadHandle,
+        TaskWasmAcceptedExecutionGuard,
+    ) {
+        let (process, handle, pending) = pending_execution();
+        (process, handle, pending.into_accepted_callback())
+    }
+
+    #[test]
+    fn canceled_task_wasm_terminalizes_exact_thread_before_quiescence() {
+        let (process, handle, guard) = pending_execution();
+        let observer_process = process.clone();
+        let observer_thread = handle.as_thread();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let observer = thread::spawn(move || {
+            observer_process.wait_for_execution_quiescence_blocking();
+            observed_tx.send(observer_thread.try_join()).unwrap();
+        });
+
+        drop(guard);
+
+        let status = observed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("thread was not terminal when process became quiescent");
+        assert!(status.is_err());
+        assert_eq!(process.lock().execution_leases, 0);
+        observer.join().unwrap();
+        drop(handle);
+    }
+
+    #[test]
+    fn closed_worker_queue_drops_pending_execution_fail_closed() {
+        let (process, handle, guard) = pending_execution();
+        let queued_callback: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _accepted = guard.into_accepted_callback();
+        });
+
+        // A closed queue owns and drops its callback without invoking it.
+        drop(queued_callback);
+
+        assert!(handle.try_join().is_some_and(|status| status.is_err()));
+        assert_eq!(process.lock().execution_leases, 0);
+        drop(handle);
+    }
+
+    #[test]
+    fn accepted_callback_conversion_is_the_only_successful_disarm() {
+        let (process, handle, guard) = pending_execution();
+        let lease = guard.into_accepted_callback();
+
+        assert!(handle.try_join().is_none());
+        assert_eq!(process.lock().execution_leases, 1);
+
+        handle.set_status_finished(Ok(Errno::Success.into()));
+        drop(lease);
+        assert_eq!(process.lock().execution_leases, 0);
+        assert_eq!(handle.try_join().unwrap().unwrap(), Errno::Success.into());
+    }
+
+    #[test]
+    fn accepted_callback_panic_terminalizes_before_quiescence() {
+        let (process, handle, accepted) = accepted_execution();
+        let observer_process = process.clone();
+        let observer_thread = handle.as_thread();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let observer = thread::spawn(move || {
+            observer_process.wait_for_execution_quiescence_blocking();
+            let _ = observed_tx.send(observer_thread.try_join());
+        });
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = accepted.admit_successor(|| -> Result<(), ()> {
+                panic!("synthetic accepted-callback panic")
+            });
+        }));
+
+        assert!(panic.is_err());
+        let status = observed_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .expect("accepted callback released quiescence before terminal status");
+        assert!(status.is_err());
+        assert_eq!(process.lock().execution_leases, 0);
+        observer.join().unwrap();
+        drop(handle);
+    }
+
+    #[test]
+    fn rejected_successor_keeps_predecessor_until_fail_closed_drop() {
+        let (process, handle, accepted) = accepted_execution();
+
+        let result = accepted.admit_successor(|| {
+            assert_eq!(process.lock().execution_leases, 1);
+            Err::<(), _>("synthetic admission rejection")
+        });
+
+        assert_eq!(result.unwrap_err(), "synthetic admission rejection");
+        assert!(handle.try_join().is_some_and(|status| status.is_err()));
+        assert_eq!(process.lock().execution_leases, 0);
+        drop(handle);
+    }
+
+    #[test]
+    fn deep_sleep_handoff_keeps_thread_live_until_successor_guard_finishes() {
+        let (process, handle, accepted) = accepted_execution();
+        let mut successor = None;
+
+        accepted
+            .admit_successor(|| {
+                assert_eq!(process.lock().execution_leases, 1);
+                let lease = process.acquire_execution_lease().unwrap();
+                successor = Some(TaskWasmExecutionGuard::new(handle.as_thread(), lease));
+                assert_eq!(process.lock().execution_leases, 2);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+
+        assert!(handle.try_join().is_none());
+        assert_eq!(process.lock().execution_leases, 1);
+        drop(successor);
+        assert!(handle.try_join().is_some_and(|status| status.is_err()));
+        assert_eq!(process.lock().execution_leases, 0);
+        drop(handle);
     }
 }

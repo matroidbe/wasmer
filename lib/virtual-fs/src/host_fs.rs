@@ -1,6 +1,6 @@
 use crate::{
-    DirEntry, FileType, FsError, Metadata, OpenOptions, OpenOptionsConfig, ReadDir, Result,
-    VirtualFile,
+    DirEntry, FileAdvice, FileType, FileWritebackFlags, FsError, Metadata, OpenOptions,
+    OpenOptionsConfig, ReadDir, Result, VirtualDirectory, VirtualFile,
 };
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize, de};
 use std::convert::TryInto;
 use std::fs;
 use std::io::{self, Seek};
+#[cfg(not(any(unix, windows)))]
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs as tfs;
@@ -221,6 +225,28 @@ impl crate::FileSystem for FileSystem {
         fs::remove_file(path).map_err(Into::into)
     }
 
+    fn open_dir(&self, path: &Path) -> Result<Box<dyn VirtualDirectory + Send + Sync>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let host_path = self.prepare_path(path)?;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                // O_DIRECTORY rejects non-directories while retaining a real
+                // read descriptor that supports fsync (unlike Linux O_PATH).
+                .custom_flags(libc::O_DIRECTORY)
+                .open(&host_path)?;
+            Ok(Box::new(Directory { file }))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(FsError::Unsupported)
+        }
+    }
+
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
@@ -239,6 +265,27 @@ impl crate::FileSystem for FileSystem {
         fs::symlink_metadata(path)
             .and_then(TryInto::try_into)
             .map_err(Into::into)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct Directory {
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl VirtualDirectory for Directory {
+    fn sync_all_to_disk(&self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { host_sync_all(&self.file) })
+    }
+
+    fn has_blocking_sync_all_to_disk(&self) -> bool {
+        true
+    }
+
+    fn sync_all_to_disk_blocking(&self) -> io::Result<()> {
+        host_sync_all(&self.file)
     }
 }
 
@@ -311,6 +358,7 @@ impl crate::FileOpener for FileSystem {
         let append = if conf.truncate { false } else { conf.append() };
 
         let mut oo = fs::OpenOptions::new();
+        let (sync, data_sync) = apply_sync_open_options(&mut oo, conf.sync(), conf.data_sync());
         oo.read(conf.read())
             .write(conf.write())
             .create_new(conf.create_new())
@@ -327,9 +375,40 @@ impl crate::FileOpener for FileSystem {
                     read,
                     write,
                     append,
+                    sync,
+                    data_sync,
                 )) as Box<dyn VirtualFile + Send + Sync + 'static>
             })
     }
+}
+
+#[cfg(unix)]
+fn apply_sync_open_options(
+    options: &mut fs::OpenOptions,
+    sync: bool,
+    data_sync: bool,
+) -> (bool, bool) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut flags = 0;
+    if sync {
+        flags |= libc::O_SYNC;
+    } else if data_sync {
+        flags |= libc::O_DSYNC;
+    }
+    if flags != 0 {
+        options.custom_flags(flags);
+    }
+    (sync, !sync && data_sync)
+}
+
+#[cfg(not(unix))]
+fn apply_sync_open_options(
+    _options: &mut fs::OpenOptions,
+    _sync: bool,
+    _data_sync: bool,
+) -> (bool, bool) {
+    (false, false)
 }
 
 /// A thin wrapper around `std::fs::File`
@@ -339,11 +418,12 @@ pub struct File {
     #[cfg_attr(feature = "enable-serde", serde(skip, default = "default_handle"))]
     handle: Handle,
     #[cfg_attr(feature = "enable-serde", serde(skip))]
-    inner: tfs::File,
+    inner: Option<tfs::File>,
     #[cfg_attr(feature = "enable-serde", serde(skip_serializing))]
     inner_std: fs::File,
     pub host_path: PathBuf,
-    #[cfg(feature = "enable-serde")]
+    sync: bool,
+    data_sync: bool,
     flags: u16,
 }
 
@@ -379,17 +459,26 @@ impl<'de> Deserialize<'de> for File {
                 let flags = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(1, &self))?;
-                let inner = fs::OpenOptions::new()
-                    .read(flags & File::READ != 0)
-                    .write(flags & File::WRITE != 0)
-                    .append(flags & File::APPEND != 0)
+                let read = flags & File::READ != 0;
+                let write = flags & File::WRITE != 0;
+                let append = flags & File::APPEND != 0;
+                let sync = flags & File::SYNC != 0;
+                let data_sync = flags & File::DATA_SYNC != 0;
+                let mut open_options = fs::OpenOptions::new();
+                let (sync, data_sync) = apply_sync_open_options(&mut open_options, sync, data_sync);
+                let inner = open_options
+                    .read(read)
+                    .write(write)
+                    .append(append)
                     .open(&host_path)
                     .map_err(|_| de::Error::custom("Could not open file on this system"))?;
                 Ok(File {
                     handle: Handle::current(),
-                    inner: tokio::fs::File::from_std(inner.try_clone().unwrap()),
+                    inner: None,
                     inner_std: inner,
                     host_path,
+                    sync,
+                    data_sync,
                     flags,
                 })
             }
@@ -418,17 +507,26 @@ impl<'de> Deserialize<'de> for File {
                 }
                 let host_path = host_path.ok_or_else(|| de::Error::missing_field("host_path"))?;
                 let flags = flags.ok_or_else(|| de::Error::missing_field("flags"))?;
-                let inner = fs::OpenOptions::new()
-                    .read(flags & File::READ != 0)
-                    .write(flags & File::WRITE != 0)
-                    .append(flags & File::APPEND != 0)
+                let read = flags & File::READ != 0;
+                let write = flags & File::WRITE != 0;
+                let append = flags & File::APPEND != 0;
+                let sync = flags & File::SYNC != 0;
+                let data_sync = flags & File::DATA_SYNC != 0;
+                let mut open_options = fs::OpenOptions::new();
+                let (sync, data_sync) = apply_sync_open_options(&mut open_options, sync, data_sync);
+                let inner = open_options
+                    .read(read)
+                    .write(write)
+                    .append(append)
                     .open(&host_path)
                     .map_err(|_| de::Error::custom("Could not open file on this system"))?;
                 Ok(File {
                     handle: Handle::current(),
-                    inner: tokio::fs::File::from_std(inner.try_clone().unwrap()),
+                    inner: None,
                     inner_std: inner,
                     host_path,
+                    sync,
+                    data_sync,
                     flags,
                 })
             }
@@ -443,6 +541,8 @@ impl File {
     const READ: u16 = 1;
     const WRITE: u16 = 2;
     const APPEND: u16 = 4;
+    const SYNC: u16 = 8;
+    const DATA_SYNC: u16 = 16;
 
     /// creates a new host file from a `std::fs::File` and a path
     pub fn new(
@@ -452,9 +552,10 @@ impl File {
         read: bool,
         write: bool,
         append: bool,
+        sync: bool,
+        data_sync: bool,
     ) -> Self {
         let mut _flags = 0;
-
         if read {
             _flags |= Self::READ;
         }
@@ -467,13 +568,21 @@ impl File {
             _flags |= Self::APPEND;
         }
 
-        let async_file = tfs::File::from_std(file.try_clone().unwrap());
+        if sync {
+            _flags |= Self::SYNC;
+        }
+
+        if data_sync {
+            _flags |= Self::DATA_SYNC;
+        }
+
         Self {
             handle,
             inner_std: file,
-            inner: async_file,
+            inner: None,
             host_path,
-            #[cfg(feature = "enable-serde")]
+            sync,
+            data_sync,
             flags: _flags,
         }
     }
@@ -482,6 +591,370 @@ impl File {
         // FIXME: no unwrap!
         self.inner_std.metadata().unwrap()
     }
+
+    pub fn try_clone_std_file(&self) -> io::Result<fs::File> {
+        self.inner_std.try_clone()
+    }
+
+    /// Materializes the Tokio view only for callers that actually use the
+    /// asynchronous I/O traits. Most WASIX host-file operations use the
+    /// blocking/positioned fast paths and therefore need only one host fd.
+    fn async_file(&mut self) -> io::Result<&mut tfs::File> {
+        if self.inner.is_none() {
+            self.inner = Some(tfs::File::from_std(self.inner_std.try_clone()?));
+        }
+        Ok(self.inner.as_mut().unwrap())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_file_advise(file: &fs::File, offset: u64, len: u64, advice: FileAdvice) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let range_error = || io::Error::from_raw_os_error(libc::EOVERFLOW);
+    let _end = offset.checked_add(len).ok_or_else(range_error)?;
+    let offset: libc::off_t = offset.try_into().map_err(|_| range_error())?;
+    let len: libc::off_t = len.try_into().map_err(|_| range_error())?;
+    let advice = match advice {
+        FileAdvice::Normal => libc::POSIX_FADV_NORMAL,
+        FileAdvice::Sequential => libc::POSIX_FADV_SEQUENTIAL,
+        FileAdvice::Random => libc::POSIX_FADV_RANDOM,
+        FileAdvice::WillNeed => libc::POSIX_FADV_WILLNEED,
+        FileAdvice::DontNeed => libc::POSIX_FADV_DONTNEED,
+        FileAdvice::NoReuse => libc::POSIX_FADV_NOREUSE,
+    };
+
+    // Unlike most libc calls, posix_fadvise returns the errno value directly
+    // and does not communicate failures through the thread-local errno slot.
+    let result = unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, advice) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(result))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_file_advise(
+    _file: &fs::File,
+    _offset: u64,
+    _len: u64,
+    _advice: FileAdvice,
+) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+fn host_file_writeback_range(
+    file: &fs::File,
+    offset: u64,
+    len: u64,
+    flags: FileWritebackFlags,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let representation_error = || io::Error::from_raw_os_error(libc::EOVERFLOW);
+    let invalid_range = || io::Error::from_raw_os_error(libc::EINVAL);
+    let offset: libc::off64_t = offset.try_into().map_err(|_| representation_error())?;
+    let len: libc::off64_t = len.try_into().map_err(|_| representation_error())?;
+
+    // Linux requires a signed, representable exclusive end. A zero length
+    // means from offset through EOF and therefore has no finite end to check.
+    if len > 0 {
+        let end = offset.checked_add(len).ok_or_else(invalid_range)?;
+        let _end: libc::off64_t = end;
+    }
+
+    let mut host_flags = 0;
+    if flags.contains(FileWritebackFlags::WAIT_BEFORE) {
+        host_flags |= libc::SYNC_FILE_RANGE_WAIT_BEFORE;
+    }
+    if flags.contains(FileWritebackFlags::WRITE) {
+        host_flags |= libc::SYNC_FILE_RANGE_WRITE;
+    }
+    if flags.contains(FileWritebackFlags::WAIT_AFTER) {
+        host_flags |= libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    }
+
+    let result = unsafe { libc::sync_file_range(file.as_raw_fd(), offset, len, host_flags) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_file_writeback_range(
+    _file: &fs::File,
+    _offset: u64,
+    _len: u64,
+    _flags: FileWritebackFlags,
+) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(unix)]
+fn positioned_read(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(unix)]
+fn positioned_write(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
+}
+
+#[cfg(unix)]
+fn positioned_write_vectored(
+    file: &fs::File,
+    bufs: &[io::IoSlice<'_>],
+    offset: u64,
+) -> io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+
+    let offset: libc::off_t = offset
+        .try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let iovcnt: libc::c_int = bufs
+        .len()
+        .try_into()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let raw_iov = bufs
+        .iter()
+        .map(|buf| {
+            let bytes: &[u8] = buf;
+            libc::iovec {
+                iov_base: bytes.as_ptr() as *mut libc::c_void,
+                iov_len: bytes.len(),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    loop {
+        let rc = unsafe { libc::pwritev(file.as_raw_fd(), raw_iov.as_ptr(), iovcnt, offset) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+const ZERO_WRITE_CHUNK_LEN: usize = 8192;
+static ZERO_WRITE_CHUNK: [u8; ZERO_WRITE_CHUNK_LEN] = [0; ZERO_WRITE_CHUNK_LEN];
+
+fn try_extend_with_zeroes(file: &fs::File, len: u64, offset: u64) -> io::Result<Option<usize>> {
+    let written = usize::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+
+    if len == 0 {
+        return Ok(Some(0));
+    }
+
+    if offset >= file.metadata()?.len() {
+        file.set_len(end)?;
+        return Ok(Some(written));
+    }
+
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn host_iov_max() -> usize {
+    static IOV_MAX: OnceLock<usize> = OnceLock::new();
+    *IOV_MAX.get_or_init(|| {
+        let max = unsafe { libc::sysconf(libc::_SC_IOV_MAX) };
+        if max > 0 { max as usize } else { 1024 }
+    })
+}
+
+#[cfg(unix)]
+fn positioned_write_zeroes(file: &fs::File, len: u64, offset: u64) -> io::Result<usize> {
+    if let Some(written) = try_extend_with_zeroes(file, len, offset)? {
+        return Ok(written);
+    }
+
+    let mut written = 0usize;
+    let mut remaining = len;
+    let max_batch = host_iov_max().max(1) * ZERO_WRITE_CHUNK_LEN;
+
+    while remaining > 0 {
+        let batch_len = (remaining.min(max_batch as u64)) as usize;
+        let full_chunks = batch_len / ZERO_WRITE_CHUNK_LEN;
+        let tail = batch_len % ZERO_WRITE_CHUNK_LEN;
+        let mut bufs = Vec::with_capacity(full_chunks + usize::from(tail > 0));
+        for _ in 0..full_chunks {
+            bufs.push(io::IoSlice::new(&ZERO_WRITE_CHUNK));
+        }
+        if tail > 0 {
+            bufs.push(io::IoSlice::new(&ZERO_WRITE_CHUNK[..tail]));
+        }
+
+        let local = positioned_write_vectored(file, &bufs, offset + written as u64)?;
+        if local == 0 {
+            break;
+        }
+        written = written
+            .checked_add(local)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        if local < batch_len {
+            break;
+        }
+        remaining -= local as u64;
+    }
+
+    Ok(written)
+}
+
+#[cfg(windows)]
+fn positioned_read(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(windows)]
+fn positioned_write(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn positioned_read(file: &mut fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    let cursor = file.stream_position()?;
+    file.seek(io::SeekFrom::Start(offset))?;
+    let read_result = file.read(buf);
+    let restore_result = file.seek(io::SeekFrom::Start(cursor));
+
+    match (read_result, restore_result) {
+        (Ok(read), Ok(_)) => Ok(read),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn positioned_write(file: &mut fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    let cursor = file.stream_position()?;
+    file.seek(io::SeekFrom::Start(offset))?;
+    let write_result = file.write(buf);
+    let restore_result = file.seek(io::SeekFrom::Start(cursor));
+
+    match (write_result, restore_result) {
+        (Ok(written), Ok(_)) => Ok(written),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn positioned_write_zeroes(file: &mut fs::File, len: u64, offset: u64) -> io::Result<usize> {
+    if let Some(written) = try_extend_with_zeroes(file, len, offset)? {
+        return Ok(written);
+    }
+
+    let mut written = 0usize;
+    while (written as u64) < len {
+        let remaining = (len - written as u64) as usize;
+        let local_len = remaining.min(ZERO_WRITE_CHUNK_LEN);
+        let local = positioned_write(
+            file,
+            &ZERO_WRITE_CHUNK[..local_len],
+            offset + written as u64,
+        )?;
+        if local == 0 {
+            break;
+        }
+        written = written
+            .checked_add(local)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        if local < local_len {
+            break;
+        }
+    }
+    Ok(written)
+}
+
+#[cfg(unix)]
+fn cvt_sync_result(mut sync: impl FnMut() -> libc::c_int) -> io::Result<()> {
+    loop {
+        if sync() == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn host_sync_all(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    cvt_sync_result(|| unsafe { libc::fsync(file.as_raw_fd()) })
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "hurd",
+    target_os = "linux",
+    target_os = "netbsd",
+    target_os = "nto",
+    target_os = "openbsd",
+))]
+fn host_sync_data(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    cvt_sync_result(|| unsafe { libc::fdatasync(file.as_raw_fd()) })
+}
+
+#[cfg(target_vendor = "apple")]
+fn host_sync_data(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    unsafe extern "C" {
+        fn fdatasync(fd: libc::c_int) -> libc::c_int;
+    }
+
+    cvt_sync_result(|| unsafe { fdatasync(file.as_raw_fd()) })
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "hurd",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "nto",
+        target_os = "openbsd",
+        target_vendor = "apple",
+    ))
+))]
+fn host_sync_data(file: &fs::File) -> io::Result<()> {
+    host_sync_all(file)
+}
+
+#[cfg(not(unix))]
+fn host_sync_all(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+fn host_sync_data(file: &fs::File) -> io::Result<()> {
+    file.sync_data()
 }
 
 //#[cfg_attr(feature = "enable-serde", typetag::serde)]
@@ -538,6 +1011,14 @@ impl VirtualFile for File {
         None
     }
 
+    fn open_read(&self) -> Option<bool> {
+        Some(self.flags & Self::READ != 0)
+    }
+
+    fn open_write(&self) -> Option<bool> {
+        Some(self.flags & (Self::WRITE | Self::APPEND) != 0)
+    }
+
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let cursor = match self.inner_std.stream_position() {
             Ok(a) => a,
@@ -556,6 +1037,221 @@ impl VirtualFile for File {
     fn poll_write_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         Poll::Ready(Ok(8192))
     }
+
+    fn has_blocking_seek(&self) -> bool {
+        true
+    }
+
+    fn seek_blocking(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        std::io::Seek::seek(&mut self.inner_std, pos)
+    }
+
+    fn has_blocking_read(&self) -> bool {
+        true
+    }
+
+    fn read_blocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        std::io::Read::read(&mut self.inner_std, buf)
+    }
+
+    fn has_blocking_read_at(&self) -> bool {
+        true
+    }
+
+    fn read_at_blocking(&mut self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        {
+            positioned_read(&self.inner_std, buf, offset)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            positioned_read(&mut self.inner_std, buf, offset)
+        }
+    }
+
+    fn has_blocking_read_at_shared(&self) -> bool {
+        cfg!(any(unix, windows))
+    }
+
+    fn read_at_blocking_shared(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        {
+            positioned_read(&self.inner_std, buf, offset)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = buf;
+            let _ = offset;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn has_blocking_write(&self) -> bool {
+        true
+    }
+
+    fn write_blocking(&mut self, buf: &[u8]) -> io::Result<usize> {
+        std::io::Write::write(&mut self.inner_std, buf)
+    }
+
+    fn write_at<'a>(&'a mut self, buf: &'a [u8], offset: u64) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            #[cfg(any(unix, windows))]
+            {
+                positioned_write(&self.inner_std, buf, offset)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                positioned_write(&mut self.inner_std, buf, offset)
+            }
+        })
+    }
+
+    fn has_blocking_write_at(&self) -> bool {
+        true
+    }
+
+    fn write_at_blocking(&mut self, buf: &[u8], offset: u64) -> io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        {
+            positioned_write(&self.inner_std, buf, offset)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            positioned_write(&mut self.inner_std, buf, offset)
+        }
+    }
+
+    fn has_blocking_write_at_shared(&self) -> bool {
+        cfg!(any(unix, windows))
+    }
+
+    fn write_at_blocking_shared(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        {
+            positioned_write(&self.inner_std, buf, offset)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = buf;
+            let _ = offset;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn has_blocking_write_vectored_at(&self) -> bool {
+        cfg!(unix)
+    }
+
+    fn write_vectored_at_blocking(
+        &mut self,
+        bufs: &[io::IoSlice<'_>],
+        offset: u64,
+    ) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            positioned_write_vectored(&self.inner_std, bufs, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = bufs;
+            let _ = offset;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn has_blocking_write_vectored_at_shared(&self) -> bool {
+        cfg!(unix)
+    }
+
+    fn write_vectored_at_blocking_shared(
+        &self,
+        bufs: &[io::IoSlice<'_>],
+        offset: u64,
+    ) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            positioned_write_vectored(&self.inner_std, bufs, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = bufs;
+            let _ = offset;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn has_blocking_write_zeroes_at(&self) -> bool {
+        true
+    }
+
+    fn write_zeroes_at_blocking(&mut self, len: u64, offset: u64) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            positioned_write_zeroes(&self.inner_std, len, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            positioned_write_zeroes(&mut self.inner_std, len, offset)
+        }
+    }
+
+    fn has_blocking_write_zeroes_at_shared(&self) -> bool {
+        cfg!(unix)
+    }
+
+    fn write_zeroes_at_blocking_shared(&self, len: u64, offset: u64) -> io::Result<usize> {
+        #[cfg(unix)]
+        {
+            positioned_write_zeroes(&self.inner_std, len, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = len;
+            let _ = offset;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn sync_data_to_disk(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { host_sync_data(&self.inner_std) })
+    }
+
+    fn sync_all_to_disk(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { host_sync_all(&self.inner_std) })
+    }
+
+    fn has_blocking_sync_data_to_disk(&self) -> bool {
+        true
+    }
+
+    fn sync_data_to_disk_blocking(&mut self) -> io::Result<()> {
+        host_sync_data(&self.inner_std)
+    }
+
+    fn has_blocking_sync_all_to_disk(&self) -> bool {
+        true
+    }
+
+    fn sync_all_to_disk_blocking(&mut self) -> io::Result<()> {
+        host_sync_all(&self.inner_std)
+    }
+
+    fn is_sync_on_write(&self, sync_metadata: bool) -> bool {
+        if sync_metadata {
+            self.sync
+        } else {
+            self.sync || self.data_sync
+        }
+    }
+
+    fn advise(&self, offset: u64, len: u64, advice: FileAdvice) -> io::Result<()> {
+        host_file_advise(&self.inner_std, offset, len, advice)
+    }
+
+    fn writeback_range(&self, offset: u64, len: u64, flags: FileWritebackFlags) -> io::Result<()> {
+        host_file_writeback_range(&self.inner_std, offset, len, flags)
+    }
 }
 
 impl AsyncRead for File {
@@ -564,8 +1260,13 @@ impl AsyncRead for File {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = match this.async_file() {
+            Ok(inner) => Pin::new(inner),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         inner.poll_read(cx, buf)
     }
 }
@@ -576,20 +1277,35 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = match this.async_file() {
+            Ok(inner) => Pin::new(inner),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         inner.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = match this.async_file() {
+            Ok(inner) => Pin::new(inner),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         inner.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = match this.async_file() {
+            Ok(inner) => Pin::new(inner),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         inner.poll_shutdown(cx)
     }
 
@@ -598,26 +1314,41 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = match this.async_file() {
+            Ok(inner) => Pin::new(inner),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         inner.poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        self.inner
+            .as_ref()
+            .map(AsyncWrite::is_write_vectored)
+            .unwrap_or(true)
     }
 }
 
 impl AsyncSeek for File {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = Pin::new(this.async_file()?);
         inner.start_seek(position)
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
+        let this = self.as_mut().get_mut();
+        let handle = this.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        let inner = match this.async_file() {
+            Ok(inner) => Pin::new(inner),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
         inner.poll_complete(cx)
     }
 }
@@ -1026,10 +1757,220 @@ mod tests {
     use tempfile::TempDir;
     use tokio::runtime::Handle;
 
-    use super::FileSystem;
+    use super::{File, FileSystem};
+    use crate::AsyncSeekExt;
     use crate::FileSystem as FileSystemTrait;
     use crate::FsError;
+    use crate::VirtualFile;
+    use crate::{FileAdvice, FileWritebackFlags};
+    use std::io::{IoSlice, SeekFrom};
     use std::path::Path;
+    use std::sync::{Arc, Barrier};
+
+    #[tokio::test]
+    async fn host_file_defers_async_descriptor_until_async_io_is_requested() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lazy-async-file.txt");
+        std::fs::write(&path, b"contents").unwrap();
+        let std_file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+
+        let mut file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        assert!(file.inner.is_none());
+        file.async_file().unwrap();
+        assert!(file.inner.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_file_advice_uses_existing_descriptor_without_async_clone() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("advice.txt");
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        let std_file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+
+        let file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        assert!(file.inner.is_none());
+        file.advise(0, 4096, FileAdvice::WillNeed).unwrap();
+        file.advise(0, 4096, FileAdvice::DontNeed).unwrap();
+        assert!(file.inner.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_file_advice_rejects_unrepresentable_range_without_async_clone() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("advice-overflow.txt");
+        std::fs::write(&path, b"contents").unwrap();
+        let std_file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+
+        let file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        let beyond_off_t = (libc::off_t::MAX as u64) + 1;
+        for (offset, len) in [(u64::MAX, 1), (beyond_off_t, 0), (0, beyond_off_t)] {
+            let error = file.advise(offset, len, FileAdvice::WillNeed).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EOVERFLOW));
+        }
+        assert!(file.inner.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_file_advice_accepts_individually_representable_boundary_ranges() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("advice-boundary.txt");
+        std::fs::write(&path, b"contents").unwrap();
+        let std_file = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+
+        let file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        let off_max = libc::off_t::MAX as u64;
+        file.advise(off_max, 1, FileAdvice::WillNeed).unwrap();
+        file.advise(off_max - 1, 3, FileAdvice::WillNeed).unwrap();
+        assert!(file.inner.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_file_range_writeback_uses_existing_descriptor_without_async_clone() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("writeback.txt");
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        let std_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        assert!(file.inner.is_none());
+        file.writeback_range(0, 4096, FileWritebackFlags::WRITE)
+            .unwrap();
+        file.writeback_range(0, 0, FileWritebackFlags::empty())
+            .unwrap();
+        assert!(file.inner.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_file_range_writeback_rejects_unrepresentable_ranges() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("writeback-overflow.txt");
+        std::fs::write(&path, b"contents").unwrap();
+        let std_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        let beyond_off_t = (libc::off64_t::MAX as u64) + 1;
+        for (offset, len) in [(beyond_off_t, 0), (0, beyond_off_t)] {
+            let error = file
+                .writeback_range(offset, len, FileWritebackFlags::WRITE)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EOVERFLOW));
+        }
+        for (offset, len) in [
+            (libc::off64_t::MAX as u64, 1),
+            (libc::off64_t::MAX as u64 - 1, 2),
+        ] {
+            let error = file
+                .writeback_range(offset, len, FileWritebackFlags::WRITE)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        }
+        assert!(file.inner.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_file_range_writeback_accepts_maximum_finite_boundary() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("writeback-boundary.txt");
+        std::fs::write(&path, b"contents").unwrap();
+        let std_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        let file = File::new(
+            Handle::current(),
+            std_file,
+            path,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+
+        file.writeback_range(
+            libc::off64_t::MAX as u64 - 1,
+            1,
+            FileWritebackFlags::empty(),
+        )
+        .unwrap();
+        assert!(file.inner.is_none());
+    }
 
     #[tokio::test]
     async fn test_new_filesystem() {
@@ -1048,6 +1989,172 @@ mod tests {
                 .is_ok(),
             "created foo2.txt"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_directory_sync_retains_identity_after_rename() {
+        let temp = TempDir::new().unwrap();
+        let original = temp.path().join("original");
+        let renamed = temp.path().join("renamed");
+        std::fs::create_dir(&original).unwrap();
+
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let directory = fs.open_dir(Path::new("/original")).unwrap();
+        assert!(directory.has_blocking_sync_all_to_disk());
+
+        std::fs::rename(&original, &renamed).unwrap();
+        assert!(!original.exists());
+
+        // A path-reopen implementation would fail here. The retained host
+        // descriptor continues to refer to the directory opened above.
+        directory.sync_all_to_disk_blocking().unwrap();
+        directory.sync_all_to_disk().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_file_write_at_preserves_cursor_and_syncs() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("foo.txt");
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let mut file = fs
+            .new_open_options()
+            .read(true)
+            .write(true)
+            .open(Path::new("/foo.txt"))
+            .expect("open file");
+
+        file.seek(SeekFrom::Start(3)).await.unwrap();
+        assert_eq!(file.write_at(b"XY", 1).await.unwrap(), 2);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_read_at());
+        let mut read_buf = [0; 2];
+        assert_eq!(file.read_at_blocking(&mut read_buf, 1).unwrap(), 2);
+        assert_eq!(&read_buf, b"XY");
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_read_at_shared());
+        let mut shared_read_buf = [0; 2];
+        assert_eq!(
+            file.read_at_blocking_shared(&mut shared_read_buf, 1)
+                .unwrap(),
+            2
+        );
+        assert_eq!(&shared_read_buf, b"XY");
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_read());
+        file.seek_blocking(SeekFrom::Start(0)).unwrap();
+        let mut read_buf = [0; 1];
+        assert_eq!(file.read_blocking(&mut read_buf).unwrap(), 1);
+        assert_eq!(&read_buf, b"a");
+        file.seek_blocking(SeekFrom::Start(3)).unwrap();
+        assert!(file.has_blocking_write_at());
+        assert_eq!(file.write_at_blocking(b"ZZ", 4).unwrap(), 2);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_write_at_shared());
+        assert_eq!(file.write_at_blocking_shared(b"QQ", 4).unwrap(), 2);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_write_vectored_at());
+        let bufs = [IoSlice::new(b"12"), IoSlice::new(b"34")];
+        assert_eq!(file.write_vectored_at_blocking(&bufs, 1).unwrap(), 4);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_write_vectored_at_shared());
+        let bufs = [IoSlice::new(b"56"), IoSlice::new(b"78")];
+        assert_eq!(file.write_vectored_at_blocking_shared(&bufs, 1).unwrap(), 4);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_write_zeroes_at());
+        assert_eq!(file.write_zeroes_at_blocking(2, 2).unwrap(), 2);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_write_zeroes_at_shared());
+        assert_eq!(file.write_zeroes_at_blocking_shared(2, 2).unwrap(), 2);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 3);
+        assert!(file.has_blocking_seek());
+        assert!(file.has_blocking_write());
+        assert_eq!(file.seek_blocking(SeekFrom::Start(3)).unwrap(), 3);
+        assert_eq!(file.write_blocking(b"Y").unwrap(), 1);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 4);
+        assert!(file.has_blocking_sync_data_to_disk());
+        assert!(file.has_blocking_sync_all_to_disk());
+        file.sync_data_to_disk_blocking().unwrap();
+        file.sync_all_to_disk_blocking().unwrap();
+        file.sync_data_to_disk().await.unwrap();
+        file.sync_all_to_disk().await.unwrap();
+        assert_eq!(file.write_zeroes_at_blocking(3, 6).unwrap(), 3);
+        assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 4);
+
+        drop(file);
+        assert_eq!(std::fs::read(path).unwrap(), b"a5\0Y8Q\0\0\0");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn host_file_shared_positioned_reads_are_concurrent_and_cursor_invariant() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("shared-positioned-read.txt");
+        let contents = b"0123456789abcdefghijklmnopqrstuv";
+        std::fs::write(&path, contents).unwrap();
+
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let mut file = fs
+            .new_open_options()
+            .read(true)
+            .open(Path::new("/shared-positioned-read.txt"))
+            .expect("open file");
+        file.seek_blocking(SeekFrom::Start(7)).unwrap();
+        assert!(file.has_blocking_read_at_shared());
+
+        let file = Arc::new(file);
+        let barrier = Arc::new(Barrier::new(4));
+        let readers = [(0_u64, b"0123"), (8, b"89ab"), (16, b"ghij"), (24, b"opqr")]
+            .into_iter()
+            .map(|(offset, expected)| {
+                let file = file.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..256 {
+                        let mut buf = [0_u8; 4];
+                        assert_eq!(
+                            file.read_at_blocking_shared(&mut buf, offset).unwrap(),
+                            buf.len()
+                        );
+                        assert_eq!(&buf, expected);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let mut file = Arc::try_unwrap(file).expect("reader retained the host file");
+        assert_eq!(file.seek_blocking(SeekFrom::Current(0)).unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn host_file_reports_native_sync_open_modes() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("foo.txt"), b"").unwrap();
+
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let data_sync_file = fs
+            .new_open_options()
+            .write(true)
+            .data_sync(true)
+            .open(Path::new("/foo.txt"))
+            .expect("open data-sync file");
+        assert!(data_sync_file.is_sync_on_write(false));
+        assert!(!data_sync_file.is_sync_on_write(true));
+
+        let sync_file = fs
+            .new_open_options()
+            .write(true)
+            .sync(true)
+            .open(Path::new("/foo.txt"))
+            .expect("open sync file");
+        assert!(sync_file.is_sync_on_write(false));
+        assert!(sync_file.is_sync_on_write(true));
     }
 
     #[tokio::test]

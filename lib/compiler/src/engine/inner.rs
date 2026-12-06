@@ -25,7 +25,8 @@ use wasmer_types::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
-    Artifact, BaseTunables, CodeMemory, FunctionExtent, GlobalFrameInfoRegistration, Tunables,
+    Artifact, BaseTunables, CodeMemory, CodeMemoryId, CodeMemoryPolicy, FunctionExtent,
+    GlobalFrameInfoRegistration, Tunables,
     types::{
         function::FunctionBodyLike,
         section::{CustomSectionLike, CustomSectionProtection, SectionIndex},
@@ -68,6 +69,8 @@ impl Engine {
                 features,
                 #[cfg(not(target_arch = "wasm32"))]
                 code_memory: vec![],
+                #[cfg(not(target_arch = "wasm32"))]
+                code_memory_policy: CodeMemoryPolicy::anonymous(),
                 #[cfg(not(target_arch = "wasm32"))]
                 signatures: SignatureRegistry::new(),
             })),
@@ -127,6 +130,8 @@ impl Engine {
                 features: Features::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 code_memory: vec![],
+                #[cfg(not(target_arch = "wasm32"))]
+                code_memory_policy: CodeMemoryPolicy::anonymous(),
                 #[cfg(not(target_arch = "wasm32"))]
                 signatures: SignatureRegistry::new(),
             })),
@@ -300,6 +305,46 @@ impl Engine {
         self.tunables = Arc::new(tunables);
     }
 
+    /// Select executable-memory ownership before this engine allocates code.
+    ///
+    /// Generic engines retain the anonymous default. A policy change after any
+    /// artifact allocation is rejected so one engine cannot mix ownership
+    /// contracts or silently downgrade a strict product policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_code_memory_policy(&mut self, policy: CodeMemoryPolicy) -> Result<(), String> {
+        let mut inner = self.inner_mut();
+        if !inner.code_memory.is_empty() {
+            return Err(
+                "code-memory policy must be configured before the first artifact allocation"
+                    .to_string(),
+            );
+        }
+        inner.code_memory_policy = policy;
+        Ok(())
+    }
+
+    /// Return the executable-memory ownership policy selected for this engine.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn code_memory_policy(&self) -> CodeMemoryPolicy {
+        self.inner().code_memory_policy.clone()
+    }
+
+    /// Return the number of executable-code allocations currently owned by
+    /// this engine.
+    ///
+    /// Sealed runtimes use this read-only count to prove that an abandoned
+    /// pending activation released its published allocation.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn code_memory_allocation_count(&self) -> usize {
+        self.inner().code_memory.len()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn rollback_code_memory_activation(&self, id: CodeMemoryId) -> bool {
+        self.inner_mut().remove_code_memory(id)
+    }
+
     /// Get a reference to attached Tunable of this engine
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tunables(&self) -> &dyn Tunables {
@@ -347,10 +392,47 @@ pub struct EngineInner {
     /// functions to memory.
     #[cfg(not(target_arch = "wasm32"))]
     code_memory: Vec<CodeMemory>,
+    /// Policy copied into every code-memory allocation owned by this engine.
+    #[cfg(not(target_arch = "wasm32"))]
+    code_memory_policy: CodeMemoryPolicy,
     /// The signature registry is used mainly to operate with trampolines
     /// performantly.
     #[cfg(not(target_arch = "wasm32"))]
     signatures: SignatureRegistry,
+}
+
+/// Rollback owner for all code-memory allocations made by one artifact build.
+///
+/// `Artifact::from_parts` holds the engine mutex for the complete transaction,
+/// so no unrelated allocation can be appended between this checkpoint and
+/// commit. Dropping this value after any error or unwind deregisters metadata
+/// and unmaps every uncommitted allocation through `CodeMemory`'s normal drop
+/// order.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CodeMemoryTransaction<'a> {
+    engine_inner: &'a mut EngineInner,
+    checkpoint: usize,
+    committed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CodeMemoryTransaction<'_> {
+    pub(crate) fn inner_mut(&mut self) -> &mut EngineInner {
+        self.engine_inner
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CodeMemoryTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.engine_inner.code_memory.truncate(self.checkpoint);
+        }
+    }
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -372,6 +454,30 @@ impl std::fmt::Debug for EngineInner {
 }
 
 impl EngineInner {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_code_memory_transaction(&mut self) -> CodeMemoryTransaction<'_> {
+        let checkpoint = self.code_memory.len();
+        CodeMemoryTransaction {
+            engine_inner: self,
+            checkpoint,
+            committed: false,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn last_code_memory_id(&self) -> Option<CodeMemoryId> {
+        self.code_memory.last().map(CodeMemory::id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remove_code_memory(&mut self, id: CodeMemoryId) -> bool {
+        let Some(index) = self.code_memory.iter().position(|memory| memory.id() == id) else {
+            return false;
+        };
+        self.code_memory.remove(index);
+        true
+    }
+
     /// Gets the compiler associated to this engine.
     #[cfg(feature = "compiler")]
     pub fn compiler(&self) -> Result<&dyn Compiler, CompileError> {
@@ -429,7 +535,8 @@ impl EngineInner {
         let (executable_sections, data_sections): (Vec<_>, _) = custom_sections
             .clone()
             .partition(|section| section.protection() == CustomSectionProtection::ReadExecute);
-        self.code_memory.push(CodeMemory::new());
+        self.code_memory
+            .push(CodeMemory::with_policy(self.code_memory_policy.clone()));
 
         let (mut allocated_functions, allocated_executable_sections, allocated_data_sections) =
             self.code_memory
@@ -495,8 +602,22 @@ impl EngineInner {
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Make memory containing compiled code executable.
-    pub(crate) fn publish_compiled_code(&mut self) {
-        self.code_memory.last_mut().unwrap().publish();
+    pub(crate) fn publish_compiled_code(&mut self) -> Result<(), CompileError> {
+        let result = self
+            .code_memory
+            .last_mut()
+            .expect("code memory must be allocated before publication")
+            .publish();
+        if let Err(message) = result {
+            // No Artifact escapes on a publication failure. Remove the failed
+            // allocation immediately so a later deserialization cannot retain
+            // an unpublished shared mapping or writable file descriptor.
+            self.code_memory.pop();
+            return Err(CompileError::Resource(format!(
+                "failed to publish executable code memory: {message}"
+            )));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -570,16 +691,31 @@ impl EngineInner {
                 })?;
             let mut file = std::io::BufWriter::new(file);
 
+            let module_label = module_info
+                .name
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(|| {
+                    module_info
+                        .hash()
+                        .map(|hash| format!("module_{}", hash.short_hash()))
+                })
+                .unwrap_or_else(|| "module".to_string());
+            let module_label = module_label.replace(char::is_whitespace, "_");
+
             for (func_index, code) in finished_functions.iter() {
                 let func_index = module_info.func_index(func_index);
-                if let Some(func_name) = module_info.function_names.get(&func_index) {
-                    let sanitized_name = func_name.replace(['\n', '\r'], "_");
-                    let line = format!(
-                        "{:p} {:x} {sanitized_name}\n",
-                        code.ptr.0 as *const _, code.length
-                    );
-                    write!(file, "{line}").map_err(|e| CompileError::Codegen(e.to_string()))?;
-                }
+                let func_name = module_info
+                    .function_names
+                    .get(&func_index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{module_label}::function_{}", func_index.as_u32()));
+                let sanitized_name = func_name.replace(char::is_whitespace, "_");
+                let line = format!(
+                    "{:p} {:x} {sanitized_name}\n",
+                    code.ptr.0 as *const _, code.length
+                );
+                write!(file, "{line}").map_err(|e| CompileError::Codegen(e.to_string()))?;
             }
 
             file.flush()
@@ -635,5 +771,67 @@ impl Default for EngineId {
         Self {
             id: NEXT_ID.fetch_add(1, SeqCst),
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_memory_policy_is_explicitly_selectable_only_before_allocation() {
+        let mut engine = Engine::headless();
+        engine
+            .set_code_memory_policy(CodeMemoryPolicy::anonymous())
+            .unwrap();
+        engine.inner_mut().code_memory.push(CodeMemory::new());
+
+        let error = engine
+            .set_code_memory_policy(CodeMemoryPolicy::anonymous())
+            .unwrap_err();
+        assert!(error.contains("before the first artifact allocation"));
+    }
+
+    #[test]
+    fn code_memory_transaction_rolls_back_uncommitted_allocations_and_keeps_committed_ones() {
+        let engine = Engine::headless();
+        let mut inner = engine.inner_mut();
+
+        {
+            let mut transaction = inner.begin_code_memory_transaction();
+            transaction.inner_mut().code_memory.push(CodeMemory::new());
+        }
+        assert!(inner.code_memory.is_empty());
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut transaction = inner.begin_code_memory_transaction();
+            transaction.inner_mut().code_memory.push(CodeMemory::new());
+            panic!("injected artifact-build panic");
+        }));
+        assert!(panic.is_err());
+        assert!(inner.code_memory.is_empty());
+
+        {
+            let mut transaction = inner.begin_code_memory_transaction();
+            transaction.inner_mut().code_memory.push(CodeMemory::new());
+            transaction.commit();
+        }
+        assert_eq!(inner.code_memory.len(), 1);
+    }
+
+    #[test]
+    fn pending_activation_rollback_removes_the_exact_allocation_out_of_order() {
+        let engine = Engine::headless();
+        let (first, second) = {
+            let mut inner = engine.inner_mut();
+            inner.code_memory.push(CodeMemory::new());
+            inner.code_memory.push(CodeMemory::new());
+            (inner.code_memory[0].id(), inner.code_memory[1].id())
+        };
+
+        assert!(engine.rollback_code_memory_activation(first));
+        let inner = engine.inner();
+        assert_eq!(inner.code_memory.len(), 1);
+        assert_eq!(inner.code_memory[0].id(), second);
     }
 }

@@ -151,6 +151,12 @@ impl Memory {
         self.0.reset(store)
     }
 
+    /// Returns whether shared fixed file mappings can remain valid across all
+    /// future growth of this memory.
+    pub fn supports_persistent_shared_fixed_remap(&self, store: &impl AsStoreRef) -> bool {
+        self.0.supports_persistent_shared_fixed_remap(store)
+    }
+
     /// Attempts to duplicate this memory (if its clonable) in a new store
     /// (copied memory)
     pub fn copy_to_store(
@@ -159,6 +165,81 @@ impl Memory {
         new_store: &mut impl AsStoreMut,
     ) -> Result<Self, MemoryError> {
         self.0.copy_to_store(store, new_store).map(Self)
+    }
+
+    /// Replace an existing page-aligned range in this memory with a shared,
+    /// file-backed host mapping.
+    ///
+    /// # Safety
+    ///
+    /// No guest or host thread may concurrently access the linear memory, and no live Rust
+    /// reference may point into the replaced range while the mapping is changed. The backing inode
+    /// must not shrink below the size validated by this call while the mapping is accessible; only
+    /// the validated final partial page may extend beyond EOF.
+    pub unsafe fn remap_shared_file_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.0
+                .remap_shared_file_fixed(store, start, len, file, file_offset)
+        }
+    }
+
+    /// Replace an existing page-aligned range in this memory with a private,
+    /// copy-on-write file-backed host mapping.
+    ///
+    /// Clean pages may be shared by independent memories, while writes remain
+    /// private to the memory that performed them.
+    ///
+    /// # Safety
+    ///
+    /// No guest or host thread may concurrently access the linear memory, and no live Rust
+    /// reference may point into the replaced range while the mapping is changed. The backing inode
+    /// must not be truncated or replaced below `file_offset + len` while the mapping is accessible.
+    pub unsafe fn remap_private_file_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.0
+                .remap_private_file_fixed(store, start, len, file, file_offset)
+        }
+    }
+
+    /// Replace an existing page-aligned range in this memory with private,
+    /// zero-filled host memory.
+    ///
+    /// # Safety
+    ///
+    /// No guest or host thread may access the replaced range while the mapping is changed, and
+    /// no live Rust reference may point into it.
+    pub unsafe fn remap_private_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe { self.0.remap_private_fixed(store, start, len) }
+    }
+
+    /// Synchronize a page-aligned memory range with its backing file.
+    pub fn msync(
+        &self,
+        store: &impl AsStoreRef,
+        start: usize,
+        len: usize,
+        flags: i32,
+    ) -> Result<(), MemoryError> {
+        self.0.msync(store, start, len, flags)
     }
 
     pub(crate) fn from_vm_extern(store: &mut impl AsStoreMut, vm_extern: VMExternMemory) -> Self {

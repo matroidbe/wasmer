@@ -1,13 +1,7 @@
 use super::*;
-use crate::{
-    WasiThreadHandle, WasiVForkAsyncify, capture_store_snapshot,
-    os::task::OwnedTaskStatus,
-    runtime::task_manager::{TaskWasm, TaskWasmRunProperties},
-    state::context_switching::ContextSwitchingEnvironment,
-    syscalls::*,
-};
+use crate::{WasiVForkAsyncify, syscalls::*};
 use serde::{Deserialize, Serialize};
-use wasmer::Memory;
+use wasmer::AsStoreMut;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ForkResult {
@@ -22,15 +16,10 @@ pub(crate) struct ForkResult {
 #[instrument(level = "trace", skip_all, fields(pid = ctx.data().process.pid().raw()), ret)]
 pub fn proc_fork<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
-    mut copy_memory: Bool,
+    copy_memory: Bool,
     pid_ptr: WasmPtr<Pid, M>,
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
-
-    wasi_try_ok!(ctx.data().ensure_static_module().map_err(|_| {
-        warn!("process forking not supported for dynamically linked modules");
-        Errno::Notsup
-    }));
 
     if let Some(context_switching_environment) = ctx.data().context_switching_environment.as_ref()
         && context_switching_environment.active_context_id()
@@ -56,6 +45,11 @@ pub fn proc_fork<M: MemorySize>(
         wasi_try_mem_ok!(pid_ptr.write(&memory, result.pid));
         return Ok(result.ret);
     }
+
+    if copy_memory == Bool::True {
+        warn!("copied-memory fork is unsupported; use vfork followed by exec");
+        return Ok(Errno::Notsup);
+    }
     trace!(%copy_memory, "capturing");
 
     if let Some(vfork) = ctx.data().vfork.as_ref() {
@@ -63,11 +57,27 @@ pub fn proc_fork<M: MemorySize>(
         return Ok(Errno::Notsup);
     }
 
-    // Fork the environment which will copy all the open file handlers
-    // and associate a new context but otherwise shares things like the
-    // file system interface. The handle to the forked process is stored
-    // in the parent process context
-    let (mut child_env, mut child_handle) = match ctx.data().fork() {
+    let supports_asyncify = ctx
+        .data()
+        .inner()
+        .main_module_instance_handles()
+        .supports_asyncify_stack_rewind();
+    if !supports_asyncify {
+        warn!("process forking requires complete Asyncify stack-rewind exports");
+        return Ok(Errno::Notsup);
+    }
+    trace!("using Asyncify vfork continuation backend");
+
+    let env = ctx.data();
+    let memory = unsafe { env.memory_view(&ctx) };
+
+    // Seed the child return slot before stack capture. The parent continuation
+    // overwrites it with the child pid when it rewinds.
+    wasi_try_mem_ok!(pid_ptr.write(&memory, 0));
+
+    // Fork the environment for a vfork continuation. The child shares the
+    // current memory until proc_exec installs a fresh process image.
+    let (mut child_env, child_handle, mut child_registration) = match ctx.data().fork_guarded() {
         Ok(p) => p,
         Err(err) => {
             debug!("could not fork process: {err}");
@@ -75,279 +85,92 @@ pub fn proc_fork<M: MemorySize>(
             return Ok(Errno::Perm);
         }
     };
-    let child_pid = child_env.process.pid();
-    let child_finished = child_env.process.finished.clone();
-
-    // We write a zero to the PID before we capture the stack
-    // so that this is what will be returned to the child
-    {
-        let mut inner = ctx.data().process.lock();
-        inner.children.push(child_env.process.clone());
-    }
-    let env = ctx.data();
-    let memory = unsafe { env.memory_view(&ctx) };
-
-    // Setup some properties in the child environment
-    wasi_try_mem_ok!(pid_ptr.write(&memory, 0));
-    let pid = child_env.pid();
-    let tid = child_env.tid();
-
-    // Pass some offsets to the unwind function
-    let pid_offset = pid_ptr.offset();
-
-    // If we are not copying the memory then we act like a `vfork`
-    // instead which will pretend to be the new process for a period
-    // of time until `proc_exec` is called at which point the fork
-    // actually occurs
-    if copy_memory == Bool::False {
-        // Perform the unwind action
-        return unwind::<M, _>(ctx, move |mut ctx, mut memory_stack, rewind_stack| {
-            // Grab all the globals and serialize them
-            let store_data = crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut())
-                .serialize()
-                .unwrap();
-            let store_data = Bytes::from(store_data);
-
-            // We first fork the environment and replace the current environment
-            // so that the process can continue to prepare for the real fork as
-            // if it had actually forked
-            child_env.swap_inner(ctx.data_mut());
-            std::mem::swap(ctx.data_mut(), &mut child_env);
-            let previous_vfork = ctx.data_mut().vfork.replace(WasiVFork {
-                asyncify: Some(WasiVForkAsyncify {
-                    rewind_stack: rewind_stack.clone(),
-                    store_data: store_data.clone(),
-                    is_64bit: M::is_64bit(),
-                }),
-                env: Box::new(child_env),
-                handle: child_handle,
-            });
-            assert!(previous_vfork.is_none()); // Already checked above
-
-            // Carry on as if the fork had taken place (which basically means
-            // it prevents to be the new process with the old one suspended)
-            // Rewind the stack and carry on
-            match rewind::<M, _>(
-                ctx,
-                Some(memory_stack.freeze()),
-                rewind_stack.freeze(),
-                store_data,
-                ForkResult {
-                    pid: 0,
-                    ret: Errno::Success,
-                },
-            ) {
-                Errno::Success => OnCalledAction::InvokeAgain,
-                err => {
-                    warn!("failed - could not rewind the stack - errno={}", err);
-                    OnCalledAction::Trap(Box::new(WasiError::Exit(err.into())))
-                }
-            }
-        });
-    }
-
-    // Create the thread that will back this forked process
-    let state = env.state.clone();
-    let bin_factory = env.bin_factory.clone();
-
-    // Perform the unwind action
-    let snapshot = capture_store_snapshot(&mut ctx.as_store_mut());
-    unwind::<M, _>(ctx, move |mut ctx, mut memory_stack, rewind_stack| {
-        let tasks = ctx.data().tasks().clone();
-        let span = debug_span!(
-            "unwind",
-            memory_stack_len = memory_stack.len(),
-            rewind_stack_len = rewind_stack.len()
-        );
-        let _span_guard = span.enter();
-        let memory_stack = memory_stack.freeze();
-        let rewind_stack = rewind_stack.freeze();
-
+    unwind::<M, _>(ctx, move |mut ctx, memory_stack, rewind_stack| {
         // Grab all the globals and serialize them
-        let store_data = snapshot.serialize().unwrap();
+        let snapshot = match crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut()) {
+            Ok(snapshot) => snapshot,
+            Err(err) => return OnCalledAction::Trap(Box::new(WasiError::from(err))),
+        };
+        let store_data = { snapshot.serialize().unwrap() };
         let store_data = Bytes::from(store_data);
+        let parent_tasks = ctx.data().tasks().clone();
 
-        // Now we use the environment and memory references
-        let runtime = child_env.runtime.clone();
-        let tasks = child_env.tasks().clone();
-        let child_memory_stack = memory_stack.clone();
-        let child_rewind_stack = rewind_stack.clone();
-
-        let env_inner = ctx.data().inner();
-        let instance_handles = env_inner.static_module_instance_handles().unwrap();
-        let module = instance_handles.module_clone();
-        let memory = instance_handles.memory_clone();
-        let spawn_type = SpawnType::CopyMemory(memory, ctx.as_store_ref());
-
-        // Spawn a new process with this current execution environment
-        let signaler = Box::new(child_env.process.clone());
-        {
-            let runtime = runtime.clone();
-            let tasks = tasks.clone();
-            let tasks_outer = tasks.clone();
-            let store_data = store_data.clone();
-
-            let run = move |mut props: TaskWasmRunProperties| {
-                let ctx = props.ctx;
-                let mut store = props.store;
-
-                // Rewind the stack and carry on
-                {
-                    trace!("rewinding child");
-                    let mut ctx = ctx.env.clone().into_mut(&mut store);
-                    let (data, mut store) = ctx.data_and_store_mut();
-                    match rewind::<M, _>(
-                        ctx,
-                        Some(child_memory_stack),
-                        child_rewind_stack,
-                        store_data.clone(),
-                        ForkResult {
-                            pid: 0,
-                            ret: Errno::Success,
-                        },
-                    ) {
-                        Errno::Success => OnCalledAction::InvokeAgain,
-                        err => {
-                            warn!(
-                                "wasm rewind failed - could not rewind the stack - errno={}",
-                                err
-                            );
-                            return;
-                        }
-                    };
-                }
-
-                // Invoke the start function
-                run::<M>(ctx, store, child_handle, None);
-            };
-
-            tasks_outer
-                .task_wasm(
-                    TaskWasm::new(Box::new(run), child_env, module, false, false)
-                        .with_globals(snapshot)
-                        .with_memory(spawn_type),
-                )
-                .map_err(|err| {
-                    warn!(
-                        "failed to fork as the process could not be spawned - {}",
-                        err
-                    );
-                    err
-                })
-                .ok();
+        // Publish and lease both sides before the in-place process switch.
+        // The current TaskWasm continues to own its original parent lease;
+        // these guards make both identities explicit across deep sleep and
+        // the later parent-resume transition.
+        if let Err(err) = child_registration.commit_child() {
+            warn!("failed to publish forked process: {err}");
+            return OnCalledAction::Trap(Box::new(WasiError::Exit(Errno::Perm.into())));
+        }
+        let child_execution = match child_env.process.acquire_execution_guard() {
+            Ok(execution) => execution,
+            Err(err) => {
+                warn!("failed to lease forked child execution: {err}");
+                child_registration.rollback_child(Errno::Canceled.into());
+                return OnCalledAction::Trap(Box::new(WasiError::Exit(Errno::Perm.into())));
+            }
+        };
+        let parent_execution = match ctx.data().acquire_parent_execution_guard() {
+            Ok(execution) => execution,
+            Err(err) => {
+                warn!("failed to retain vfork parent execution: {err}");
+                child_execution.finish(Ok(Errno::Canceled.into()));
+                child_registration.rollback_child(Errno::Canceled.into());
+                return OnCalledAction::Trap(Box::new(WasiError::Exit(Errno::Perm.into())));
+            }
         };
 
+        // Replace the current environment only after both process leases
+        // coexist. The parent environment remains local until rewind has
+        // succeeded, making failure rollback non-blocking and exact.
+        child_env.swap_inner(ctx.data_mut());
+        std::mem::swap(ctx.data_mut(), &mut child_env);
+
+        // Carry on as if the fork had taken place (which basically means
+        // it prevents to be the new process with the old one suspended)
         // Rewind the stack and carry on
         match rewind::<M, _>(
-            ctx,
-            Some(memory_stack),
-            rewind_stack,
-            store_data,
+            ctx.as_mut(),
+            Some(memory_stack.freeze()),
+            rewind_stack.clone().freeze(),
+            store_data.clone(),
             ForkResult {
-                pid: child_pid.raw() as Pid,
+                pid: 0,
                 ret: Errno::Success,
             },
         ) {
-            Errno::Success => OnCalledAction::InvokeAgain,
+            Errno::Success => {
+                parent_execution.arm_fail_closed();
+                let previous_vfork = ctx.data_mut().vfork.replace(WasiVFork {
+                    asyncify: Some(WasiVForkAsyncify {
+                        rewind_stack: rewind_stack.clone(),
+                        store_data: store_data.clone(),
+                        is_64bit: M::is_64bit(),
+                    }),
+                    env: Box::new(child_env),
+                    handle: child_handle,
+                    parent_execution,
+                    child_execution,
+                });
+                assert!(previous_vfork.is_none()); // Already checked above
+                child_registration.complete_child_launch(&parent_tasks);
+                OnCalledAction::InvokeAgain
+            }
             err => {
                 warn!("failed - could not rewind the stack - errno={}", err);
+                // Restore the parent before releasing either side of the
+                // failed switch. The original parent TaskWasm still owns
+                // execution, so its supplemental guard is a safe handoff.
+                ctx.data_mut().swap_inner(&mut child_env);
+                let mut failed_child = std::mem::replace(ctx.data_mut(), child_env);
+                failed_child.owned_handles.push(child_handle);
+                child_execution.finish(Ok(err.into()));
+                ctx.data_mut()
+                    .restore_parent_execution_guard(parent_execution);
+                child_registration.rollback_child(err.into());
                 OnCalledAction::Trap(Box::new(WasiError::Exit(err.into())))
             }
         }
     })
-}
-
-fn run<M: MemorySize>(
-    ctx: WasiFunctionEnv,
-    mut store: Store,
-    child_handle: WasiThreadHandle,
-    rewind_state: Option<(RewindState, RewindResultType)>,
-) -> ExitCode {
-    let env = ctx.data(&store);
-    let tasks = env.tasks().clone();
-    let pid = env.pid();
-    let tid = env.tid();
-
-    // If we need to rewind then do so
-    if let Some((rewind_state, rewind_result)) = rewind_state {
-        let mut ctx = ctx.env.clone().into_mut(&mut store);
-        let res = rewind_ext::<M>(
-            &mut ctx,
-            Some(rewind_state.memory_stack),
-            rewind_state.rewind_stack,
-            rewind_state.store_data,
-            rewind_result,
-        );
-        if res != Errno::Success {
-            return res.into();
-        }
-    }
-
-    let mut ret: ExitCode = Errno::Success.into();
-    let (mut store, err) = if ctx.data(&store).thread.is_main() {
-        trace!(%pid, %tid, "re-invoking main");
-        let start = ctx
-            .data(&store)
-            .inner()
-            .static_module_instance_handles()
-            .unwrap()
-            .start
-            .clone()
-            .unwrap();
-        ContextSwitchingEnvironment::run_main_context(&ctx, store, start.into(), vec![])
-    } else {
-        trace!(%pid, %tid, "re-invoking thread_spawn");
-        let start = ctx
-            .data(&store)
-            .inner()
-            .static_module_instance_handles()
-            .unwrap()
-            .thread_spawn
-            .clone()
-            .unwrap();
-        let params = vec![0i32.into(), 0i32.into()];
-        ContextSwitchingEnvironment::run_main_context(&ctx, store, start.into(), params)
-    };
-    if let Err(err) = err {
-        match err.downcast::<WasiError>() {
-            Ok(WasiError::Exit(exit_code)) => {
-                ret = exit_code;
-            }
-            Ok(WasiError::DeepSleep(deep)) => {
-                trace!(%pid, %tid, "entered a deep sleep");
-
-                // Create the respawn function
-                let respawn = {
-                    let tasks = tasks.clone();
-                    let rewind_state = deep.rewind;
-                    move |ctx, store, rewind_result| {
-                        run::<M>(
-                            ctx,
-                            store,
-                            child_handle,
-                            Some((
-                                rewind_state,
-                                RewindResultType::RewindWithResult(rewind_result),
-                            )),
-                        );
-                    }
-                };
-
-                /// Spawns the WASM process after a trigger
-                unsafe {
-                    tasks.resume_wasm_after_poller(Box::new(respawn), ctx, store, deep.trigger)
-                };
-                return Errno::Success.into();
-            }
-            _ => {}
-        }
-    }
-    trace!(%pid, %tid, "child exited (code = {})", ret);
-
-    // Clean up the environment and return the result
-    ctx.on_exit((&mut store), Some(ret));
-
-    // We drop the handle at the last moment which will close the thread
-    drop(child_handle);
-    ret
 }

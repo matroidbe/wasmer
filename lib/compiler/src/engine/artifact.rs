@@ -9,16 +9,20 @@ use std::sync::{
 #[cfg(feature = "compiler")]
 use crate::ModuleEnvironment;
 use crate::{
-    ArtifactBuild, ArtifactBuildFromArchive, ArtifactCreate, Engine, EngineInner, Features,
-    FrameInfosVariant, FunctionExtent, GlobalFrameInfoRegistration, InstantiationError, Tunables,
+    ArtifactBuild, ArtifactBuildFromArchive, ArtifactCreate, CodeMemoryId, DetachedArtifactBuild,
+    Engine, EngineInner, Features, FrameInfosVariant, FunctionExtent, GlobalFrameInfoRegistration,
+    InstantiationError, Tunables,
     engine::{link::link_module, resolver::resolve_tags},
     lib::std::vec::IntoIter,
     register_frame_info, resolve_imports,
-    serialize::{MetadataHeader, SerializableModule},
-    types::relocation::{RelocationLike, RelocationTarget},
+    serialize::{ArchivedSerializableModule, MetadataHeader, SerializableModule},
+    types::{
+        module::CompileModuleInfo,
+        relocation::{RelocationLike, RelocationTarget},
+    },
 };
 #[cfg(feature = "static-artifact-create")]
-use crate::{Compiler, FunctionBodyData, ModuleTranslationState, types::module::CompileModuleInfo};
+use crate::{Compiler, FunctionBodyData, ModuleTranslationState};
 #[cfg(any(feature = "static-artifact-create", feature = "static-artifact-load"))]
 use crate::{serialize::SerializableCompilation, types::symbols::ModuleMetadata};
 
@@ -33,11 +37,13 @@ use crate::object::{
     Object, ObjectMetadataBuilder, emit_compilation, emit_data, get_object_for_target,
 };
 
+#[cfg(feature = "compiler")]
+use wasmer_types::CompilationProgressCallback;
 use wasmer_types::{
-    ArchivedDataInitializerLocation, ArchivedOwnedDataInitializer, CompilationProgressCallback,
-    CompileError, DataInitializer, DataInitializerLike, DataInitializerLocation,
-    DataInitializerLocationLike, DeserializeError, FunctionIndex, LocalFunctionIndex, MemoryIndex,
-    ModuleInfo, OwnedDataInitializer, SerializeError, SignatureIndex, TableIndex,
+    ArchivedDataInitializerLocation, ArchivedOwnedDataInitializer, CompileError, DataInitializer,
+    DataInitializerLike, DataInitializerLocation, DataInitializerLocationLike, DeserializeError,
+    FunctionIndex, LocalFunctionIndex, MemoryIndex, ModuleHash, ModuleInfo, OwnedDataInitializer,
+    SerializeError, SignatureIndex, TableIndex, VMOffsets,
     entity::{BoxedSlice, PrimaryMap},
     target::{CpuFeature, Target},
 };
@@ -58,13 +64,24 @@ pub struct AllocatedArtifact {
     // using 'Artifact::take_frame_info_registration' method
     // so the GloabelFrameInfo and MMap stays in sync and get dropped at the same time
     frame_info_registration: Option<GlobalFrameInfoRegistration>,
-    finished_functions: BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>,
+    // These immutable pointer tables are shared by every VM instance of this
+    // artifact. The executable allocation itself remains owned by EngineInner.
+    finished_functions: Arc<BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>>,
 
     #[cfg_attr(feature = "artifact-size", loupe(skip))]
-    finished_function_call_trampolines: BoxedSlice<SignatureIndex, VMTrampoline>,
+    finished_function_call_trampolines: Arc<BoxedSlice<SignatureIndex, VMTrampoline>>,
     finished_dynamic_function_trampolines: BoxedSlice<FunctionIndex, FunctionBodyPtr>,
     signatures: BoxedSlice<SignatureIndex, VMSignatureHash>,
     finished_function_lengths: BoxedSlice<LocalFunctionIndex, usize>,
+
+    /// Host-layout offsets derived from this artifact's immutable module.
+    ///
+    /// Instance creation clones this compact value instead of rescanning the
+    /// module and recomputing every VMContext offset. The module name is the
+    /// only artifact metadata that can change after allocation, and it is not
+    /// an input to `VMOffsets`.
+    #[cfg_attr(feature = "artifact-size", loupe(skip))]
+    vm_offsets: VMOffsets,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,10 +118,70 @@ impl Default for ArtifactId {
 #[cfg_attr(feature = "artifact-size", derive(loupe::MemoryUsage))]
 pub struct Artifact {
     id: ArtifactId,
+    code_memory_id: Option<CodeMemoryId>,
     artifact: ArtifactBuildVariant,
     // The artifact will only be allocated in memory in case we can execute it
     // (that means, if the target != host then this will be None).
     allocated: Option<AllocatedArtifact>,
+}
+
+/// A deserialized artifact whose published executable memory has not escaped
+/// its activation transaction.
+///
+/// Dropping this value releases the artifact and then removes its exact
+/// engine-owned `CodeMemory` allocation, which deregisters frame and unwind
+/// metadata before unmapping code. [`PendingArtifact::commit`] transfers the
+/// artifact to its caller and permanently commits that allocation.
+#[doc(hidden)]
+pub struct PendingArtifact {
+    artifact: Option<Artifact>,
+    engine: Engine,
+    code_memory_id: Option<CodeMemoryId>,
+}
+
+impl PendingArtifact {
+    fn new(engine: &Engine, artifact: Artifact) -> Self {
+        let code_memory_id = artifact.code_memory_id;
+        Self {
+            artifact: Some(artifact),
+            engine: engine.clone(),
+            code_memory_id,
+        }
+    }
+
+    /// Borrow the validated artifact while rollback ownership remains pending.
+    pub fn artifact(&self) -> &Artifact {
+        self.artifact
+            .as_ref()
+            .expect("pending artifact must exist before commit")
+    }
+
+    /// Return the module hash while rollback ownership remains pending.
+    pub fn module_hash(&self) -> Option<ModuleHash> {
+        self.artifact().module_info().hash
+    }
+
+    /// Commit executable-memory ownership and return the activated artifact.
+    pub fn commit(mut self) -> Artifact {
+        self.code_memory_id = None;
+        self.artifact
+            .take()
+            .expect("pending artifact may only be committed once")
+    }
+}
+
+impl Drop for PendingArtifact {
+    fn drop(&mut self) {
+        let artifact = self.artifact.take();
+        drop(artifact);
+        if let Some(code_memory_id) = self.code_memory_id.take() {
+            let removed = self.engine.rollback_code_memory_activation(code_memory_id);
+            debug_assert!(
+                removed,
+                "pending artifact lost rollback ownership of its code memory"
+            );
+        }
+    }
 }
 
 /// Artifacts may be created as the result of the compilation of a wasm
@@ -115,9 +192,64 @@ pub struct Artifact {
 pub enum ArtifactBuildVariant {
     Plain(ArtifactBuild),
     Archived(ArtifactBuildFromArchive),
+    Detached(DetachedArtifactBuild),
 }
 
 impl Artifact {
+    fn checked_serialized_module(
+        bytes: &[u8],
+    ) -> Result<&ArchivedSerializableModule, DeserializeError> {
+        if !ArtifactBuild::is_deserializable(bytes) {
+            return Err(DeserializeError::Incompatible(
+                "The provided bytes are not a Wasmer universal artifact".to_string(),
+            ));
+        }
+
+        let bytes = Self::get_byte_slice(bytes, ArtifactBuild::MAGIC_HEADER.len(), bytes.len())?;
+        let metadata_len = MetadataHeader::parse(bytes)?;
+        let metadata_slice = Self::get_byte_slice(bytes, MetadataHeader::LEN, bytes.len())?;
+        let metadata_slice = Self::get_byte_slice(metadata_slice, 0, metadata_len)?;
+        SerializableModule::archive_from_slice_checked(metadata_slice)
+    }
+
+    fn validate_cpu_features(
+        target: &Target,
+        cpu_features: EnumSet<CpuFeature>,
+    ) -> Result<(), DeserializeError> {
+        if target.is_native() && !target.cpu_features().is_superset(cpu_features) {
+            return Err(DeserializeError::Incompatible(format!(
+                "Some CPU Features needed for the artifact are missing: {:?}",
+                cpu_features.difference(*target.cpu_features())
+            )));
+        }
+        Ok(())
+    }
+
+    /// Inspect a serialized universal artifact without allocating or publishing
+    /// executable code.
+    ///
+    /// This performs the same magic, metadata ABI, checked archive, and native
+    /// CPU-feature validation as checked deserialization, then returns the
+    /// module hash embedded by the compiler. Static-object artifacts are not
+    /// accepted because inspecting them requires the static artifact loader.
+    pub fn inspect_serialized(
+        engine: &Engine,
+        bytes: &[u8],
+    ) -> Result<ModuleHash, DeserializeError> {
+        let archived = Self::checked_serialized_module(bytes)?;
+        let compile_info: CompileModuleInfo =
+            rkyv::deserialize::<_, rkyv::rancor::Error>(&archived.compile_info)
+                .map_err(|error| DeserializeError::CorruptedBinary(error.to_string()))?;
+        let cpu_features = EnumSet::from_u64(archived.cpu_features.to_native());
+        Self::validate_cpu_features(engine.target(), cpu_features)?;
+
+        compile_info.module.hash.ok_or_else(|| {
+            DeserializeError::CorruptedBinary(
+                "serialized artifact does not contain an embedded module hash".to_string(),
+            )
+        })
+    }
+
     /// Compile a data buffer into a `ArtifactBuild`, which may then be instantiated.
     #[cfg(feature = "compiler")]
     pub fn new(
@@ -222,14 +354,7 @@ impl Artifact {
             }
 
             let artifact = ArtifactBuildFromArchive::try_new(bytes, |bytes| {
-                let bytes =
-                    Self::get_byte_slice(bytes, ArtifactBuild::MAGIC_HEADER.len(), bytes.len())?;
-
-                let metadata_len = MetadataHeader::parse(bytes)?;
-                let metadata_slice = Self::get_byte_slice(bytes, MetadataHeader::LEN, bytes.len())?;
-                let metadata_slice = Self::get_byte_slice(metadata_slice, 0, metadata_len)?;
-
-                SerializableModule::archive_from_slice_checked(metadata_slice)
+                Self::checked_serialized_module(bytes.as_ref())
             })?;
 
             let mut inner_engine = engine.inner_mut();
@@ -238,6 +363,56 @@ impl Artifact {
                 ArtifactBuildVariant::Archived(artifact),
                 engine.target(),
             )
+        }
+    }
+
+    /// Deserialize and validate a serialized artifact, then detach the
+    /// serialized archive once all runtime metadata has been materialized.
+    ///
+    /// This is intended for sealed, precompiled-only executors. The resulting
+    /// artifact can be instantiated normally but cannot be re-serialized.
+    /// Releasing the archive avoids pinning code and relocation bytes that have
+    /// already been copied, linked, and published into executable memory.
+    ///
+    /// # Safety
+    /// See [`Self::deserialize`].
+    pub unsafe fn deserialize_detached(
+        engine: &Engine,
+        bytes: OwnedBuffer,
+    ) -> Result<Self, DeserializeError> {
+        unsafe { Self::deserialize_detached_pending(engine, bytes) }.map(PendingArtifact::commit)
+    }
+
+    /// Deserialize a detached artifact while retaining rollback ownership of
+    /// its published executable memory.
+    ///
+    /// Callers that perform fallible admission or evidence work after
+    /// deserialization should use this entry point and call
+    /// [`PendingArtifact::commit`] only after those steps succeed.
+    ///
+    /// # Safety
+    /// See [`Self::deserialize`].
+    pub unsafe fn deserialize_detached_pending(
+        engine: &Engine,
+        bytes: OwnedBuffer,
+    ) -> Result<PendingArtifact, DeserializeError> {
+        unsafe {
+            let artifact = if !ArtifactBuild::is_deserializable(bytes.as_ref()) {
+                Self::deserialize(engine, bytes)?
+            } else {
+                let artifact = ArtifactBuildFromArchive::try_new(bytes, |bytes| {
+                    Self::checked_serialized_module(bytes.as_ref())
+                })?;
+
+                let mut inner_engine = engine.inner_mut();
+                Self::from_parts_with_archive_policy(
+                    &mut inner_engine,
+                    ArtifactBuildVariant::Archived(artifact),
+                    engine.target(),
+                    true,
+                )?
+            };
+            Ok(PendingArtifact::new(engine, artifact))
         }
     }
 
@@ -294,22 +469,33 @@ impl Artifact {
         artifact: ArtifactBuildVariant,
         target: &Target,
     ) -> Result<Self, DeserializeError> {
+        Self::from_parts_with_archive_policy(engine_inner, artifact, target, false)
+    }
+
+    fn from_parts_with_archive_policy(
+        engine_inner: &mut EngineInner,
+        artifact: ArtifactBuildVariant,
+        target: &Target,
+        detach_archive: bool,
+    ) -> Result<Self, DeserializeError> {
         if !target.is_native() {
             return Ok(Self {
                 id: Default::default(),
+                code_memory_id: None,
                 artifact,
                 allocated: None,
             });
         } else {
-            // check if cpu features are compatible before anything else
-            let cpu_features = artifact.cpu_features();
-            if !target.cpu_features().is_superset(cpu_features) {
-                return Err(DeserializeError::Incompatible(format!(
-                    "Some CPU Features needed for the artifact are missing: {:?}",
-                    cpu_features.difference(*target.cpu_features())
-                )));
-            }
+            // Check CPU compatibility before allocating executable memory.
+            Self::validate_cpu_features(target, artifact.cpu_features())?;
         }
+
+        // Allocation, relocation, publication, unwind/frame registration, and
+        // detached metadata materialization are one engine-owned transaction.
+        // Any error or panic before the final commit removes every allocation
+        // made by this artifact build.
+        let mut code_memory_transaction = engine_inner.begin_code_memory_transaction();
+        let engine_inner = code_memory_transaction.inner_mut();
         let module_info = artifact.module_info();
         let (
             finished_functions,
@@ -331,7 +517,15 @@ impl Artifact {
                 a.get_dynamic_function_trampolines_ref().values(),
                 a.get_custom_sections_ref().values(),
             )?,
+            ArtifactBuildVariant::Detached(_) => {
+                unreachable!("detached artifacts have already been allocated and linked")
+            }
         };
+        let code_memory_id = engine_inner.last_code_memory_id().ok_or_else(|| {
+            DeserializeError::Generic(
+                "artifact allocation completed without engine-owned code memory".to_string(),
+            )
+        })?;
 
         let get_got_address: Box<dyn Fn(RelocationTarget) -> Option<usize>> = match &artifact {
             ArtifactBuildVariant::Plain(p) => {
@@ -369,6 +563,9 @@ impl Artifact {
                     Box::new(|_: RelocationTarget| None)
                 }
             }
+            ArtifactBuildVariant::Detached(_) => {
+                unreachable!("detached artifacts have already been allocated and linked")
+            }
         };
 
         match &artifact {
@@ -402,6 +599,9 @@ impl Artifact {
                 a.get_libcall_trampoline_len(),
                 &get_got_address,
             ),
+            ArtifactBuildVariant::Detached(_) => {
+                unreachable!("detached artifacts have already been allocated and linked")
+            }
         };
 
         // Compute indices into the shared signature table.
@@ -429,6 +629,9 @@ impl Artifact {
                     a.get_custom_sections_ref()[v].bytes.len(),
                 )
             }),
+            ArtifactBuildVariant::Detached(_) => {
+                unreachable!("detached artifacts have already been allocated and linked")
+            }
         };
         #[allow(unused_variables)]
         let compact_unwind = match &artifact {
@@ -446,6 +649,9 @@ impl Artifact {
                     )
                 })
             }
+            ArtifactBuildVariant::Detached(_) => {
+                unreachable!("detached artifacts have already been allocated and linked")
+            }
         };
 
         #[cfg(all(not(target_arch = "wasm32"), feature = "compiler"))]
@@ -454,7 +660,7 @@ impl Artifact {
         }
 
         // Make all code compiled thus far executable.
-        engine_inner.publish_compiled_code();
+        engine_inner.publish_compiled_code()?;
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(compact_unwind) = compact_unwind {
@@ -476,19 +682,34 @@ impl Artifact {
             .map(|extent| extent.length)
             .collect::<PrimaryMap<LocalFunctionIndex, usize>>()
             .into_boxed_slice();
-        let finished_functions = finished_functions
-            .values()
-            .map(|extent| extent.ptr)
-            .collect::<PrimaryMap<LocalFunctionIndex, FunctionBodyPtr>>()
-            .into_boxed_slice();
+        let finished_functions = Arc::new(
+            finished_functions
+                .values()
+                .map(|extent| extent.ptr)
+                .collect::<PrimaryMap<LocalFunctionIndex, FunctionBodyPtr>>()
+                .into_boxed_slice(),
+        );
         let finished_function_call_trampolines =
-            finished_function_call_trampolines.into_boxed_slice();
+            Arc::new(finished_function_call_trampolines.into_boxed_slice());
         let finished_dynamic_function_trampolines =
             finished_dynamic_function_trampolines.into_boxed_slice();
         let signatures = signatures.into_boxed_slice();
 
+        let artifact = if detach_archive {
+            match artifact {
+                ArtifactBuildVariant::Archived(archive) => {
+                    ArtifactBuildVariant::Detached(DetachedArtifactBuild::from_archive(&archive)?)
+                }
+                artifact => artifact,
+            }
+        } else {
+            artifact
+        };
+        let vm_offsets = VMOffsets::new(std::mem::size_of::<usize>() as u8, artifact.module_info());
+
         let mut artifact = Self {
             id: Default::default(),
+            code_memory_id: Some(code_memory_id),
             artifact,
             allocated: Some(AllocatedArtifact {
                 frame_info_registered: false,
@@ -498,6 +719,7 @@ impl Artifact {
                 finished_dynamic_function_trampolines,
                 signatures,
                 finished_function_lengths,
+                vm_offsets,
             }),
         };
 
@@ -508,6 +730,7 @@ impl Artifact {
             engine_inner.register_frame_info(frame_info);
         }
 
+        code_memory_transaction.commit();
         Ok(artifact)
     }
 
@@ -583,6 +806,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.create_module_info(),
             Self::Archived(artifact) => artifact.create_module_info(),
+            Self::Detached(artifact) => artifact.create_module_info(),
         }
     }
 
@@ -590,6 +814,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.set_module_info_name(name),
             Self::Archived(artifact) => artifact.set_module_info_name(name),
+            Self::Detached(artifact) => artifact.set_module_info_name(name),
         }
     }
 
@@ -597,6 +822,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.module_info(),
             Self::Archived(artifact) => artifact.module_info(),
+            Self::Detached(artifact) => artifact.module_info(),
         }
     }
 
@@ -604,6 +830,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.features(),
             Self::Archived(artifact) => artifact.features(),
+            Self::Detached(artifact) => artifact.features(),
         }
     }
 
@@ -611,6 +838,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.cpu_features(),
             Self::Archived(artifact) => artifact.cpu_features(),
+            Self::Detached(artifact) => artifact.cpu_features(),
         }
     }
 
@@ -618,6 +846,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.memory_styles(),
             Self::Archived(artifact) => artifact.memory_styles(),
+            Self::Detached(artifact) => artifact.memory_styles(),
         }
     }
 
@@ -625,6 +854,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.table_styles(),
             Self::Archived(artifact) => artifact.table_styles(),
+            Self::Detached(artifact) => artifact.table_styles(),
         }
     }
 
@@ -640,6 +870,11 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
                 .map(OwnedDataInitializerVariant::Archived)
                 .collect::<Vec<_>>()
                 .into_iter(),
+            Self::Detached(artifact) => artifact
+                .data_initializers()
+                .map(OwnedDataInitializerVariant::Plain)
+                .collect::<Vec<_>>()
+                .into_iter(),
         }
     }
 
@@ -647,6 +882,7 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuildVariant {
         match self {
             Self::Plain(artifact) => artifact.serialize(),
             Self::Archived(artifact) => artifact.serialize(),
+            Self::Detached(artifact) => artifact.serialize(),
         }
     }
 }
@@ -741,27 +977,22 @@ impl Artifact {
             .collect::<PrimaryMap<LocalFunctionIndex, _>>()
             .into_boxed_slice();
 
-        let frame_info_registration = &mut self
-            .allocated
-            .as_mut()
-            .expect("It must be allocated")
-            .frame_info_registration;
+        let module_info = self.artifact.create_module_info();
+        let frame_infos = match &mut self.artifact {
+            ArtifactBuildVariant::Plain(p) => {
+                FrameInfosVariant::Owned(p.get_frame_info_ref().clone())
+            }
+            ArtifactBuildVariant::Archived(a) => FrameInfosVariant::Archived(a.clone()),
+            ArtifactBuildVariant::Detached(a) => {
+                FrameInfosVariant::Owned(a.take_frame_info_for_registration()?)
+            }
+        };
+        let frame_info_registration =
+            register_frame_info(module_info, &finished_function_extents, frame_infos);
 
-        *frame_info_registration = register_frame_info(
-            self.artifact.create_module_info(),
-            &finished_function_extents,
-            match &self.artifact {
-                ArtifactBuildVariant::Plain(p) => {
-                    FrameInfosVariant::Owned(p.get_frame_info_ref().clone())
-                }
-                ArtifactBuildVariant::Archived(a) => FrameInfosVariant::Archived(a.clone()),
-            },
-        );
-
-        self.allocated
-            .as_mut()
-            .expect("It must be allocated")
-            .frame_info_registered = true;
+        let allocated = self.allocated.as_mut().expect("It must be allocated");
+        allocated.frame_info_registration = frame_info_registration;
+        allocated.frame_info_registered = true;
 
         Ok(())
     }
@@ -786,6 +1017,16 @@ impl Artifact {
             .finished_functions
     }
 
+    fn shared_finished_functions(&self) -> Arc<BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>> {
+        Arc::clone(
+            &self
+                .allocated
+                .as_ref()
+                .expect("It must be allocated")
+                .finished_functions,
+        )
+    }
+
     /// Returns the function call trampolines allocated in memory of this
     /// `Artifact`, ready to be run.
     pub fn finished_function_call_trampolines(&self) -> &BoxedSlice<SignatureIndex, VMTrampoline> {
@@ -794,6 +1035,18 @@ impl Artifact {
             .as_ref()
             .expect("It must be allocated")
             .finished_function_call_trampolines
+    }
+
+    fn shared_finished_function_call_trampolines(
+        &self,
+    ) -> Arc<BoxedSlice<SignatureIndex, VMTrampoline>> {
+        Arc::clone(
+            &self
+                .allocated
+                .as_ref()
+                .expect("It must be allocated")
+                .finished_function_call_trampolines,
+        )
     }
 
     /// Returns the dynamic function trampolines allocated in memory
@@ -870,7 +1123,14 @@ impl Artifact {
                 memory_definition_locations,
                 table_definition_locations,
                 global_definition_locations,
-            ) = InstanceAllocator::new(&module);
+            ) = InstanceAllocator::new_with_offsets(
+                self.allocated
+                    .as_ref()
+                    .expect("Artifact::instantiate called on a non-host artifact")
+                    .vm_offsets
+                    .clone(),
+                &module,
+            );
             let finished_memories = tunables
                 .create_memories(
                     context,
@@ -898,8 +1158,8 @@ impl Artifact {
                 allocator,
                 module,
                 context,
-                self.finished_functions().clone(),
-                self.finished_function_call_trampolines().clone(),
+                self.shared_finished_functions(),
+                self.shared_finished_function_call_trampolines(),
                 finished_memories,
                 finished_tables,
                 finished_globals,
@@ -1284,21 +1544,114 @@ impl Artifact {
                 .collect::<PrimaryMap<LocalFunctionIndex, usize>>()
                 .into_boxed_slice();
 
+            // Build the variant first so its module remains available while
+            // deriving the cached host-layout offsets.
+            let artifact = ArtifactBuildVariant::Plain(artifact);
+            let vm_offsets =
+                VMOffsets::new(std::mem::size_of::<usize>() as u8, artifact.module_info());
+
             Ok(Self {
                 id: Default::default(),
-                artifact: ArtifactBuildVariant::Plain(artifact),
+                code_memory_id: None,
+                artifact,
                 allocated: Some(AllocatedArtifact {
                     frame_info_registered: false,
                     frame_info_registration: None,
-                    finished_functions: finished_functions.into_boxed_slice(),
-                    finished_function_call_trampolines: finished_function_call_trampolines
-                        .into_boxed_slice(),
+                    finished_functions: Arc::new(finished_functions.into_boxed_slice()),
+                    finished_function_call_trampolines: Arc::new(
+                        finished_function_call_trampolines.into_boxed_slice(),
+                    ),
                     finished_dynamic_function_trampolines: finished_dynamic_function_trampolines
                         .into_boxed_slice(),
                     signatures: signatures.into_boxed_slice(),
                     finished_function_lengths,
+                    vm_offsets,
                 }),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::function::CompiledFunctionFrameInfo;
+    use wasmer_types::{TrapCode, TrapInformation};
+    use wasmer_vm::VMFunctionBody;
+
+    fn empty_boxed_slice<K, V>() -> BoxedSlice<K, V>
+    where
+        K: wasmer_types::entity::EntityRef,
+    {
+        PrimaryMap::<K, V>::new().into_boxed_slice()
+    }
+
+    fn detached_artifact_with_one_frame(code: *const VMFunctionBody) -> Artifact {
+        let mut frame = CompiledFunctionFrameInfo::default();
+        frame.traps.push(TrapInformation {
+            code_offset: 0,
+            trap_code: TrapCode::UnreachableCodeReached,
+        });
+        let mut frame_infos = PrimaryMap::new();
+        frame_infos.push(frame);
+
+        let mut finished_functions = PrimaryMap::new();
+        finished_functions.push(FunctionBodyPtr(code));
+        let mut finished_function_lengths = PrimaryMap::new();
+        finished_function_lengths.push(1);
+
+        let artifact =
+            ArtifactBuildVariant::Detached(DetachedArtifactBuild::for_frame_info_test(frame_infos));
+        let vm_offsets = VMOffsets::new(std::mem::size_of::<usize>() as u8, artifact.module_info());
+
+        Artifact {
+            id: ArtifactId::default(),
+            code_memory_id: None,
+            artifact,
+            allocated: Some(AllocatedArtifact {
+                frame_info_registered: false,
+                frame_info_registration: None,
+                finished_functions: Arc::new(finished_functions.into_boxed_slice()),
+                finished_function_call_trampolines: Arc::new(empty_boxed_slice()),
+                finished_dynamic_function_trampolines: empty_boxed_slice(),
+                signatures: empty_boxed_slice(),
+                finished_function_lengths: finished_function_lengths.into_boxed_slice(),
+                vm_offsets,
+            }),
+        }
+    }
+
+    #[test]
+    fn detached_frame_info_registration_moves_once_and_is_idempotent() {
+        // Registration treats code addresses as opaque range keys. Back this
+        // test range with a live, uniquely allocated byte so it cannot overlap
+        // another concurrent registration.
+        let code = Box::new(0_u8);
+        let code_ptr = (&*code as *const u8).cast::<VMFunctionBody>();
+        let mut artifact = detached_artifact_with_one_frame(code_ptr);
+
+        artifact.internal_register_frame_info().unwrap();
+        let registration = artifact
+            .internal_take_frame_info_registration()
+            .expect("one function must produce a global frame registration");
+
+        let detached = match &mut artifact.artifact {
+            ArtifactBuildVariant::Detached(detached) => detached,
+            _ => unreachable!("test artifact must remain detached"),
+        };
+        let error = detached
+            .take_frame_info_for_registration()
+            .expect_err("registration must consume detached frame metadata");
+        assert!(
+            error.to_string().contains("already transferred"),
+            "unexpected ownership error: {error}"
+        );
+
+        artifact
+            .internal_register_frame_info()
+            .expect("repeated registration must be a harmless no-op");
+        assert!(artifact.internal_take_frame_info_registration().is_none());
+
+        drop(registration);
     }
 }

@@ -79,6 +79,11 @@ pub struct Intrinsics<'ctx> {
     pub ctpop_i64: FunctionValue<'ctx>,
     pub ctpop_i8x16: FunctionValue<'ctx>,
 
+    pub fshl_i32: FunctionValue<'ctx>,
+    pub fshl_i64: FunctionValue<'ctx>,
+    pub fshr_i32: FunctionValue<'ctx>,
+    pub fshr_i64: FunctionValue<'ctx>,
+
     pub fp_rounding_md: BasicMetadataValueEnum<'ctx>,
     pub fp_exception_md: BasicMetadataValueEnum<'ctx>,
     pub fp_ogt_md: BasicMetadataValueEnum<'ctx>,
@@ -421,6 +426,10 @@ impl<'ctx> Intrinsics<'ctx> {
 
         let ret_i32_take_i32 = i32_ty.fn_type(&[i32_ty_basic_md], false);
         let ret_i64_take_i64 = i64_ty.fn_type(&[i64_ty_basic_md], false);
+        let ret_i32_take_i32_i32_i32 =
+            i32_ty.fn_type(&[i32_ty_basic_md, i32_ty_basic_md, i32_ty_basic_md], false);
+        let ret_i64_take_i64_i64_i64 =
+            i64_ty.fn_type(&[i64_ty_basic_md, i64_ty_basic_md, i64_ty_basic_md], false);
 
         let ret_f32_take_f32 = f32_ty.fn_type(&[f32_ty_basic_md], false);
         let ret_f64_take_f64 = f64_ty.fn_type(&[f64_ty_basic_md], false);
@@ -580,6 +589,11 @@ impl<'ctx> Intrinsics<'ctx> {
             ctpop_i32: add_function_with_attrs("llvm.ctpop.i32", ret_i32_take_i32, None),
             ctpop_i64: add_function_with_attrs("llvm.ctpop.i64", ret_i64_take_i64, None),
             ctpop_i8x16: add_function_with_attrs("llvm.ctpop.v16i8", ret_i8x16_take_i8x16, None),
+
+            fshl_i32: add_function_with_attrs("llvm.fshl.i32", ret_i32_take_i32_i32_i32, None),
+            fshl_i64: add_function_with_attrs("llvm.fshl.i64", ret_i64_take_i64_i64_i64, None),
+            fshr_i32: add_function_with_attrs("llvm.fshr.i32", ret_i32_take_i32_i32_i32, None),
+            fshr_i64: add_function_with_attrs("llvm.fshr.i64", ret_i64_take_i64_i64_i64, None),
 
             fp_rounding_md: context.metadata_string("round.tonearest").into(),
             fp_exception_md: context.metadata_string("fpexcept.strict").into(),
@@ -1417,13 +1431,17 @@ pub enum MemoryCache<'ctx> {
         ptr_to_current_length: PointerValue<'ctx>,
     },
     /// The memory is always in the same place.
-    Static { base_ptr: PointerValue<'ctx> },
+    Static {
+        base_ptr: PointerValue<'ctx>,
+        ptr_to_current_length: PointerValue<'ctx>,
+    },
 }
 
 #[derive(Clone)]
 struct TableCache<'ctx> {
     ptr_to_base_ptr: PointerValue<'ctx>,
     ptr_to_bounds: PointerValue<'ctx>,
+    ptr_to_anyfuncs_ptr: PointerValue<'ctx>,
 }
 
 #[derive(Clone, Copy)]
@@ -1567,13 +1585,13 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
                     intrinsics.vmmemory_definition_base_element,
                     "",
                 ));
+                let current_length_ptr = err!(cache_builder.build_struct_gep(
+                    intrinsics.vmmemory_definition_ty,
+                    memory_definition_ptr,
+                    intrinsics.vmmemory_definition_current_length_element,
+                    "",
+                ));
                 let value = if let MemoryStyle::Dynamic { .. } = memory_style {
-                    let current_length_ptr = err!(cache_builder.build_struct_gep(
-                        intrinsics.vmmemory_definition_ty,
-                        memory_definition_ptr,
-                        intrinsics.vmmemory_definition_current_length_element,
-                        "",
-                    ));
                     MemoryCache::Dynamic {
                         ptr_to_base_ptr: base_ptr,
                         ptr_to_current_length: current_length_ptr,
@@ -1587,7 +1605,10 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
                         format!("memory base_ptr {}", index.as_u32()),
                         base_ptr.as_instruction_value().unwrap(),
                     );
-                    MemoryCache::Static { base_ptr }
+                    MemoryCache::Static {
+                        base_ptr,
+                        ptr_to_current_length: current_length_ptr,
+                    }
                 };
 
                 self.cached_memories.insert(index, value);
@@ -1604,7 +1625,7 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
         ctx_ptr_value: PointerValue<'ctx>,
         offsets: &VMOffsets,
         builder: &Builder<'ctx>,
-    ) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>), CompileError> {
+    ) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>), CompileError> {
         if let Some(local_table_index) = wasm_module.local_table_index(table_index) {
             let offset = intrinsics.i64_ty.const_int(
                 offsets
@@ -1627,7 +1648,18 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
                 unsafe { err!(builder.build_gep(intrinsics.i8_ty, ctx_ptr_value, &[offset], "")) };
             let ptr_to_bounds = err!(builder.build_bit_cast(ptr_to_bounds, intrinsics.ptr_ty, ""))
                 .into_pointer_value();
-            Ok((ptr_to_base_ptr, ptr_to_bounds))
+            let offset = intrinsics.i64_ty.const_int(
+                offsets
+                    .vmctx_vmtable_definition_anyfuncs(local_table_index)
+                    .into(),
+                false,
+            );
+            let ptr_to_anyfuncs_ptr =
+                unsafe { err!(builder.build_gep(intrinsics.i8_ty, ctx_ptr_value, &[offset], "")) };
+            let ptr_to_anyfuncs_ptr =
+                err!(builder.build_bit_cast(ptr_to_anyfuncs_ptr, intrinsics.ptr_ty, ""))
+                    .into_pointer_value();
+            Ok((ptr_to_base_ptr, ptr_to_bounds, ptr_to_anyfuncs_ptr))
         } else {
             let offset = intrinsics.i64_ty.const_int(
                 offsets.vmctx_vmtable_import_definition(table_index).into(),
@@ -1663,7 +1695,15 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
                 unsafe { err!(builder.build_gep(intrinsics.i8_ty, definition_ptr, &[offset], "")) };
             let ptr_to_bounds = err!(builder.build_bit_cast(ptr_to_bounds, intrinsics.ptr_ty, ""))
                 .into_pointer_value();
-            Ok((ptr_to_base_ptr, ptr_to_bounds))
+            let offset = intrinsics
+                .i64_ty
+                .const_int(offsets.vmtable_definition_anyfuncs().into(), false);
+            let ptr_to_anyfuncs_ptr =
+                unsafe { err!(builder.build_gep(intrinsics.i8_ty, definition_ptr, &[offset], "")) };
+            let ptr_to_anyfuncs_ptr =
+                err!(builder.build_bit_cast(ptr_to_anyfuncs_ptr, intrinsics.ptr_ty, ""))
+                    .into_pointer_value();
+            Ok((ptr_to_base_ptr, ptr_to_bounds, ptr_to_anyfuncs_ptr))
         }
     }
 
@@ -1673,7 +1713,7 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
         intrinsics: &Intrinsics<'ctx>,
         module: &Module<'ctx>,
         body_builder: &Builder<'ctx>,
-    ) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>), CompileError> {
+    ) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>), CompileError> {
         let (cached_tables, wasm_module, ctx_ptr_value, cache_builder, offsets) = (
             &mut self.cached_tables,
             self.wasm_module,
@@ -1689,8 +1729,8 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
             ))
         })?;
 
-        // If the table is growable, it may change, so we can't cache the pointers; they need to
-        // go directly in the function body at the point where they're needed
+        // If the table is growable, it may change, so keep preparing the field
+        // pointers in the function body at the point where the table is used.
         if is_growable {
             Self::build_table_prepare(
                 table_index,
@@ -1705,22 +1745,25 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
             let TableCache {
                 ptr_to_base_ptr,
                 ptr_to_bounds,
+                ptr_to_anyfuncs_ptr,
             } = match cached_tables.entry(table_index) {
                 Entry::Occupied(entry) => entry.get().clone(),
                 Entry::Vacant(entry) => {
-                    let (ptr_to_base_ptr, ptr_to_bounds) = Self::build_table_prepare(
-                        table_index,
-                        intrinsics,
-                        module,
-                        wasm_module,
-                        ctx_ptr_value,
-                        offsets,
-                        cache_builder,
-                    )?;
+                    let (ptr_to_base_ptr, ptr_to_bounds, ptr_to_anyfuncs_ptr) =
+                        Self::build_table_prepare(
+                            table_index,
+                            intrinsics,
+                            module,
+                            wasm_module,
+                            ctx_ptr_value,
+                            offsets,
+                            cache_builder,
+                        )?;
 
                     let v = TableCache {
                         ptr_to_base_ptr,
                         ptr_to_bounds,
+                        ptr_to_anyfuncs_ptr,
                     };
 
                     entry.insert(v.clone());
@@ -1729,7 +1772,7 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
                 }
             };
 
-            Ok((ptr_to_base_ptr, ptr_to_bounds))
+            Ok((ptr_to_base_ptr, ptr_to_bounds, ptr_to_anyfuncs_ptr))
         }
     }
 
@@ -1740,7 +1783,7 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
         module: &Module<'ctx>,
         body_builder: &Builder<'ctx>,
     ) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), CompileError> {
-        let (ptr_to_base_ptr, ptr_to_bounds) =
+        let (ptr_to_base_ptr, ptr_to_bounds, _) =
             self.table_prepare(index, intrinsics, module, body_builder)?;
 
         // Safe to unwrap since an out-of-bounds index will be caught be table_prepare
@@ -1767,6 +1810,34 @@ impl<'ctx, 'a> CtxType<'ctx, 'a> {
             bounds.as_instruction_value().unwrap(),
         );
         Ok((base_ptr, bounds))
+    }
+
+    pub fn table_anyfuncs(
+        &mut self,
+        index: TableIndex,
+        intrinsics: &Intrinsics<'ctx>,
+        module: &Module<'ctx>,
+        body_builder: &Builder<'ctx>,
+    ) -> Result<PointerValue<'ctx>, CompileError> {
+        let (_, _, ptr_to_anyfuncs_ptr) =
+            self.table_prepare(index, intrinsics, module, body_builder)?;
+
+        let builder = if is_table_growable(self.wasm_module, index).unwrap() {
+            &body_builder
+        } else {
+            &self.cache_builder
+        };
+
+        let anyfuncs =
+            err!(builder.build_load(intrinsics.ptr_ty, ptr_to_anyfuncs_ptr, "table_anyfuncs"))
+                .into_pointer_value();
+        tbaa_label(
+            module,
+            intrinsics,
+            format!("table_anyfuncs {}", index.index()),
+            anyfuncs.as_instruction_value().unwrap(),
+        );
+        Ok(anyfuncs)
     }
 
     // Return a pointer to the beginning of a local funcref Table (a pointer related to vmctx).

@@ -1,6 +1,7 @@
 pub mod module_cache;
 pub mod package_loader;
 pub mod resolver;
+pub mod sealed_loader_audit;
 pub mod task_manager;
 
 use self::module_cache::CacheError;
@@ -147,6 +148,16 @@ impl<'a> ModuleInput<'a> {
     }
 }
 
+/// Process resource limits exposed by a WASIX runtime.
+///
+/// Limits are runtime policy: embedders may choose conservative values that
+/// reflect host-side constraints that are not directly visible in guest memory.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceLimits {
+    /// Effective process stack limit in bytes.
+    pub stack: Option<u64>,
+}
+
 /// Runtime components used when running WebAssembly programs.
 ///
 /// Think of this as the "System" in "WebAssembly Systems Interface".
@@ -160,6 +171,11 @@ where
 
     /// Retrieve the active [`VirtualTaskManager`].
     fn task_manager(&self) -> &Arc<dyn VirtualTaskManager>;
+
+    /// Process resource limits reported to WASIX programs.
+    fn resource_limits(&self) -> ResourceLimits {
+        ResourceLimits::default()
+    }
 
     /// A package loader.
     fn package_loader(&self) -> Arc<dyn PackageLoader + Send + Sync> {
@@ -377,6 +393,9 @@ pub async fn load_module(
 
     match result {
         Ok(module) => return Ok(module),
+        Err(error) if module_cache.is_authoritative() => {
+            return Err(crate::SpawnError::CacheError(error));
+        }
         Err(CacheError::NotFound) => {}
         Err(other) => {
             tracing::warn!(
@@ -459,6 +478,7 @@ pub struct PluggableRuntime {
     pub source: Arc<dyn Source + Send + Sync>,
     pub engine: Engine,
     pub module_cache: Arc<dyn ModuleCache + Send + Sync>,
+    pub resource_limits: ResourceLimits,
     pub tty: Option<Arc<dyn TtyBridge + Send + Sync>>,
     #[cfg(feature = "journal")]
     pub read_only_journals: Vec<Arc<DynReadableJournal>>,
@@ -500,6 +520,7 @@ impl PluggableRuntime {
             source: Arc::new(source),
             package_loader: Arc::new(loader),
             module_cache: Arc::new(module_cache::in_memory()),
+            resource_limits: ResourceLimits::default(),
             #[cfg(feature = "journal")]
             read_only_journals: Vec::new(),
             #[cfg(feature = "journal")]
@@ -519,6 +540,11 @@ impl PluggableRuntime {
 
     pub fn set_engine(&mut self, engine: Engine) -> &mut Self {
         self.engine = engine;
+        self
+    }
+
+    pub fn set_resource_limits(&mut self, resource_limits: ResourceLimits) -> &mut Self {
+        self.resource_limits = resource_limits;
         self
     }
 
@@ -627,6 +653,10 @@ impl Runtime for PluggableRuntime {
         &self.rt
     }
 
+    fn resource_limits(&self) -> ResourceLimits {
+        self.resource_limits
+    }
+
     fn tty(&self) -> Option<&(dyn TtyBridge + Send + Sync)> {
         self.tty.as_deref()
     }
@@ -688,6 +718,7 @@ pub struct OverriddenRuntime {
     source: Option<Arc<dyn Source + Send + Sync>>,
     engine: Option<Engine>,
     module_cache: Option<Arc<dyn ModuleCache + Send + Sync>>,
+    resource_limits: Option<ResourceLimits>,
     tty: Option<Arc<dyn TtyBridge + Send + Sync>>,
     additional_imports: Vec<ImportCallback>,
     instance_callbacks: Vec<InstanceCallback>,
@@ -708,6 +739,7 @@ impl OverriddenRuntime {
             source: None,
             engine: None,
             module_cache: None,
+            resource_limits: None,
             tty: None,
             additional_imports: Vec::new(),
             instance_callbacks: Vec::new(),
@@ -753,6 +785,11 @@ impl OverriddenRuntime {
 
     pub fn with_module_cache(mut self, module_cache: Arc<dyn ModuleCache + Send + Sync>) -> Self {
         self.module_cache.replace(module_cache);
+        self
+    }
+
+    pub fn with_resource_limits(mut self, resource_limits: ResourceLimits) -> Self {
+        self.resource_limits.replace(resource_limits);
         self
     }
 
@@ -818,6 +855,11 @@ impl Runtime for OverriddenRuntime {
         } else {
             self.inner.task_manager()
         }
+    }
+
+    fn resource_limits(&self) -> ResourceLimits {
+        self.resource_limits
+            .unwrap_or_else(|| self.inner.resource_limits())
     }
 
     fn source(&self) -> Arc<dyn Source + Send + Sync> {
@@ -928,5 +970,60 @@ impl Runtime for OverriddenRuntime {
         } else {
             self.inner.active_journal()
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod authoritative_cache_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct AuthoritativeMissCache;
+
+    #[async_trait::async_trait]
+    impl ModuleCache for AuthoritativeMissCache {
+        fn is_authoritative(&self) -> bool {
+            true
+        }
+
+        async fn load(&self, _key: ModuleHash, _engine: &Engine) -> Result<Module, CacheError> {
+            Err(CacheError::NotFound)
+        }
+
+        async fn contains(&self, _key: ModuleHash, _engine: &Engine) -> Result<bool, CacheError> {
+            Ok(false)
+        }
+
+        async fn save(
+            &self,
+            _key: ModuleHash,
+            _engine: &Engine,
+            _module: &Module,
+        ) -> Result<(), CacheError> {
+            Err(CacheError::other(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "authoritative cache is immutable",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn authoritative_miss_is_terminal_without_compilation_fallback() {
+        let engine = Engine::default();
+        let cache: Arc<dyn ModuleCache + Send + Sync> = Arc::new(AuthoritativeMissCache);
+        assert!(cache.is_authoritative());
+
+        let error = load_module(
+            &engine,
+            cache.as_ref(),
+            ModuleInput::Bytes(Cow::Borrowed(b"\0asm\x01\0\0\0")),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::SpawnError::CacheError(CacheError::NotFound)
+        ));
     }
 }

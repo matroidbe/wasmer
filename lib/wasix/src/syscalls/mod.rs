@@ -136,8 +136,8 @@ pub(crate) use crate::{
     },
     runtime::SpawnType,
     state::{
-        self, InodeGuard, InodeWeakGuard, PollEvent, PollEventBuilder, WasiFutex, WasiState,
-        iterate_poll_events,
+        self, InodeGuard, InodeWeakGuard, PollEvent, PollEventBuilder, WasiFutex,
+        WasiFutexRegistry, WasiSharedMemoryMapping, WasiState, iterate_poll_events,
     },
     utils::{self, map_io_err},
 };
@@ -341,10 +341,23 @@ where
                 return Poll::Ready(Ok(res));
             }
             if let Some(signals) = self.ctx.data().thread.pop_signals_or_subscribe(cx.waker()) {
-                if let Err(err) = WasiEnv::process_signals_internal(self.ctx, signals) {
+                let processed_guest_signal =
+                    match WasiEnv::process_signals_internal(self.ctx, signals) {
+                        Ok(processed) => processed,
+                        Err(err) => {
+                            return Poll::Ready(Err(err));
+                        }
+                    };
+                if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
                     return Poll::Ready(Err(err));
                 }
-                return Poll::Ready(Ok(Err(Errno::Intr)));
+                if let Poll::Ready(res) = Pin::new(&mut self.pinned_work).poll(cx) {
+                    return Poll::Ready(Ok(res));
+                }
+                if processed_guest_signal {
+                    return Poll::Ready(Ok(Err(Errno::Intr)));
+                }
+                self.ctx.data().thread.signals_subscribe(cx.waker());
             }
             Poll::Pending
         }
@@ -461,12 +474,12 @@ pub(crate) fn maybe_backoff<M: MemorySize>(
     // Determine if we need to do a backoff, if so lets do one
     if let Some(backoff) = env.process.acquire_cpu_backoff_token(env.tasks()) {
         tracing::trace!("exponential CPU backoff {:?}", backoff.backoff_time());
-        if let AsyncifyAction::Finish(mut ctx, _) =
-            __asyncify_with_deep_sleep::<M, _, _>(ctx, backoff)?
-        {
-            Ok(Ok(ctx))
-        } else {
-            Ok(Err(Errno::Success))
+        match __asyncify(&mut ctx, None, async move {
+            backoff.await;
+            Ok(())
+        })? {
+            Ok(()) => Ok(Ok(ctx)),
+            Err(err) => Ok(Err(err)),
         }
     } else {
         Ok(Ok(ctx))
@@ -612,8 +625,8 @@ where
     let mut work = {
         let inode = fd_entry.inode.clone();
         let tasks = env.tasks().clone();
-        let mut guard = inode.write();
-        match guard.deref_mut() {
+        let guard = inode.read();
+        match guard.deref() {
             Kind::Socket { socket } => {
                 // Clone the socket and release the lock
                 let socket = socket.clone();
@@ -654,8 +667,8 @@ where
     }
 
     let inode = fd_entry.inode.clone();
-    let mut guard = inode.write();
-    match guard.deref_mut() {
+    let guard = inode.read();
+    match guard.deref() {
         Kind::Socket { socket } => {
             // Clone the socket and release the lock
             let socket = socket.clone();
@@ -667,6 +680,33 @@ where
             // Otherwise we block on the work and process it
             // using an asynchronou context
             block_on(work)
+        }
+        _ => Err(Errno::Notsock),
+    }
+}
+
+/// Performs a synchronous operation on the socket without entering asyncify.
+pub(crate) fn __sock_actor_env<T, F>(
+    env: &WasiEnv,
+    sock: WasiFd,
+    rights: Rights,
+    actor: F,
+) -> Result<T, Errno>
+where
+    F: FnOnce(crate::net::socket::InodeSocket, Fd) -> Result<T, Errno>,
+{
+    let fd_entry = env.state.fs.get_fd(sock)?;
+    if !rights.is_empty() && !fd_entry.inner.rights.contains(rights) {
+        return Err(Errno::Access);
+    }
+
+    let inode = fd_entry.inode.clone();
+    let guard = inode.read();
+    match guard.deref() {
+        Kind::Socket { socket } => {
+            let socket = socket.clone();
+            drop(guard);
+            actor(socket, fd_entry)
         }
         _ => Err(Errno::Notsock),
     }
@@ -685,28 +725,7 @@ where
     F: FnOnce(crate::net::socket::InodeSocket, Fd) -> Result<T, Errno>,
 {
     let env = ctx.data();
-    let tasks = env.tasks().clone();
-
-    let fd_entry = env.state.fs.get_fd(sock)?;
-    if !rights.is_empty() && !fd_entry.inner.rights.contains(rights) {
-        return Err(Errno::Access);
-    }
-
-    let inode = fd_entry.inode.clone();
-
-    let tasks = env.tasks().clone();
-    let mut guard = inode.write();
-    match guard.deref_mut() {
-        Kind::Socket { socket } => {
-            // Clone the socket and release the lock
-            let socket = socket.clone();
-            drop(guard);
-
-            // Start the work using the socket
-            actor(socket, fd_entry)
-        }
-        _ => Err(Errno::Notsock),
-    }
+    __sock_actor_env(env, sock, rights, actor)
 }
 
 /// Performs mutable work on a socket under an asynchronous runtime with
@@ -730,8 +749,8 @@ where
     }
 
     let inode = fd_entry.inode.clone();
-    let mut guard = inode.write();
-    match guard.deref_mut() {
+    let guard = inode.read();
+    match guard.deref() {
         Kind::Socket { socket } => {
             // Clone the socket and release the lock
             let socket = socket.clone();
@@ -1017,7 +1036,7 @@ pub(crate) fn deep_sleep<M: MemorySize>(
     trigger: Pin<Box<AsyncifyFuture>>,
 ) -> Result<(), WasiError> {
     // Grab all the globals and serialize them
-    let store_data = crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut())
+    let store_data = crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut())?
         .serialize()
         .unwrap();
     let store_data = Bytes::from(store_data);
@@ -1033,9 +1052,12 @@ pub(crate) fn deep_sleep<M: MemorySize>(
         // If journal'ing is enabled then we dump the stack into the journal
         if ctx.data().enable_journal {
             // Grab all the globals and serialize them
-            let store_data = crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut())
-                .serialize()
-                .unwrap();
+            let snapshot =
+                match crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut()) {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => return OnCalledAction::Trap(Box::new(WasiError::from(err))),
+                };
+            let store_data = snapshot.serialize().unwrap();
             let store_data = Bytes::from(store_data);
 
             tracing::trace!(
@@ -1158,8 +1180,9 @@ where
     let asyncify_data = wasi_try_ok!(unwind_pointer.try_into().map_err(|_| Errno::Overflow));
     if let Some(asyncify_start_unwind) = env
         .inner()
-        .static_module_instance_handles()
-        .and_then(|handles| handles.asyncify_start_unwind.clone())
+        .main_module_instance_handles()
+        .asyncify_start_unwind
+        .clone()
     {
         asyncify_start_unwind.call(&mut ctx, asyncify_data);
     } else {
@@ -1222,10 +1245,8 @@ where
             .map_err(|err| format!("failed to read stack: {err}"))?;
 
         // Notify asyncify that we are no longer unwinding
-        if let Some(asyncify_stop_unwind) = env
-            .inner()
-            .static_module_instance_handles()
-            .and_then(|i| i.asyncify_stop_unwind.clone())
+        if let Some(asyncify_stop_unwind) =
+            env.inner().main_module_instance_handles().asyncify_stop_unwind.clone()
         {
             asyncify_stop_unwind.call(&mut ctx);
         } else {
@@ -1283,11 +1304,14 @@ pub fn rewind_ext<M: MemorySize>(
     let store_snapshot = match StoreSnapshot::deserialize(&store_data[..]) {
         Ok(a) => a,
         Err(err) => {
-            warn!("snapshot restore failed - the store snapshot could not be deserialized");
+            warn!("snapshot restore failed - the store snapshot could not be deserialized: {err}");
             return Errno::Unknown;
         }
     };
-    crate::utils::store::restore_store_snapshot(ctx, &store_snapshot);
+    if let Err(err) = crate::utils::store::restore_store_snapshot(ctx, &store_snapshot) {
+        warn!("snapshot restore failed - destination store is incompatible: {err}");
+        return Errno::Unknown;
+    }
     let env = ctx.data();
     let memory = match env.try_memory_view(&ctx) {
         Some(v) => v,
@@ -1340,8 +1364,9 @@ pub fn rewind_ext<M: MemorySize>(
     let asyncify_data = wasi_try!(rewind_pointer.try_into().map_err(|_| Errno::Overflow));
     if let Some(asyncify_start_rewind) = env
         .inner()
-        .static_module_instance_handles()
-        .and_then(|a| a.asyncify_start_rewind.clone())
+        .main_module_instance_handles()
+        .asyncify_start_rewind
+        .clone()
     {
         asyncify_start_rewind.call(ctx, asyncify_data);
     } else {
@@ -1443,8 +1468,9 @@ where
         let env = ctx.data();
         if let Some(asyncify_stop_rewind) = env
             .inner()
-            .static_module_instance_handles()
-            .and_then(|handles| handles.asyncify_stop_rewind.clone())
+            .main_module_instance_handles()
+            .asyncify_stop_rewind
+            .clone()
         {
             asyncify_stop_rewind.call(ctx);
         } else {

@@ -123,7 +123,7 @@ pub fn proc_spawn2<M: MemorySize>(
     // and associate a new context but otherwise shares things like the
     // file system interface. The handle to the forked process is stored
     // in the parent process context
-    let (mut child_env, mut child_handle) = match ctx.data().fork() {
+    let (mut child_env, child_handle, mut child_registration) = match ctx.data().fork_guarded() {
         Ok(p) => p,
         Err(err) => {
             debug!("could not fork process: {err}");
@@ -132,14 +132,10 @@ pub fn proc_spawn2<M: MemorySize>(
         }
     };
 
-    {
-        let mut inner = ctx.data().process.lock();
-        inner.children.push(child_env.process.clone());
-    }
-
     // Setup some properties in the child environment
     let pid = child_env.pid();
     let tid = child_env.tid();
+    let child_process = child_env.process.clone();
     wasi_try_mem_ok!(ret.write(&memory, pid.raw()));
     Span::current()
         .record("pid", pid.raw())
@@ -156,6 +152,25 @@ pub fn proc_spawn2<M: MemorySize>(
 
     let mut builder = Some(child_env);
 
+    // Instance creation can run guest start/initializer code. Make the exact
+    // child identity visible in its parent and registry before resolving any
+    // launch implementation, including arbitrary built-ins.
+    let tasks = ctx.data().tasks().clone();
+    if let Err(err) = child_registration.commit_child() {
+        error!(child_pid = %pid, "failed to publish child process: {err}");
+        let _ = ret.write(&memory, 0);
+        return Ok(Errno::Perm);
+    }
+    let launch_execution = match child_process.acquire_execution_guard() {
+        Ok(execution) => execution,
+        Err(err) => {
+            error!(child_pid = %pid, "failed to lease child launch: {err}");
+            child_registration.rollback_child(Errno::Canceled.into());
+            let _ = ret.write(&memory, 0);
+            return Ok(Errno::Perm);
+        }
+    };
+
     let process = match bin_factory.try_built_in(name.clone(), Some(&ctx), &mut builder) {
         Ok(a) => Ok(a),
         Err(err) => {
@@ -171,8 +186,17 @@ pub fn proc_spawn2<M: MemorySize>(
     };
 
     match process {
-        Ok(_) => {
-            ctx.data_mut().owned_handles.push(child_handle);
+        Ok(handle) => {
+            if let Err(err) = launch_execution.monitor(handle, &tasks) {
+                error!(child_pid = %pid, "failed to monitor child launch: {err}");
+                child_registration.rollback_child(Errno::Canceled.into());
+                let _ = ret.write(&memory, 0);
+                return Ok(Errno::Canceled);
+            }
+            child_registration.complete_child_launch(&tasks);
+            // The launched child environment owns its main handle. Keeping a
+            // clone in the parent makes RSS and task slots grow per spawn.
+            drop(child_handle);
             trace!(child_pid = %pid, "spawned sub-process");
             Ok(Errno::Success)
         }
@@ -181,6 +205,9 @@ pub fn proc_spawn2<M: MemorySize>(
 
             debug!(child_pid = %pid, "process failed with (err={})", err_exit_code);
 
+            launch_execution.finish(Ok(err_exit_code));
+            child_registration.rollback_child(err_exit_code);
+            let _ = ret.write(&memory, 0);
             Ok(Errno::Noexec)
         }
     }
@@ -225,6 +252,8 @@ fn apply_fd_op<M: MemorySize>(
                 // TODO: verify this is correct
                 inner: FdInner {
                     offset: fd_entry.inner.offset.clone(),
+                    ofd: fd_entry.inner.ofd.clone(),
+                    readdir_cache: fd_entry.inner.readdir_cache.clone(),
                     rights: fd_entry.inner.rights_inheriting,
                     fd_flags: {
                         let mut f = fd_entry.inner.fd_flags;

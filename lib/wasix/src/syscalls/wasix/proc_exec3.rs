@@ -152,18 +152,17 @@ pub fn proc_exec3<M: MemorySize>(
         // Record the stack offsets before we give up ownership of the wasi_env
         let stack_lower = wasi_env.layout.stack_lower;
         let stack_upper = wasi_env.layout.stack_upper;
+        let child_tasks = wasi_env.tasks().clone();
 
         // Spawn a new process with this current execution environment
         let mut err_exit_code: ExitCode = Errno::Success.into();
 
         let spawn_result = {
             let bin_factory = Box::new(ctx.data().bin_factory.clone());
-            let tasks = wasi_env.tasks().clone();
-
             let mut config = Some(wasi_env);
 
             match bin_factory.try_built_in(name.clone(), Some(&ctx), &mut config) {
-                Ok(a) => Ok(()),
+                Ok(handle) => Ok(handle),
                 Err(err) => {
                     if !err.is_not_found() {
                         error!("builtin failed - {}", err);
@@ -175,9 +174,9 @@ pub fn proc_exec3<M: MemorySize>(
                     __asyncify_light(ctx.data(), None, async {
                         let ret = bin_factory.spawn(name_inner, env).await;
                         match ret {
-                            Ok(ret) => {
+                            Ok(handle) => {
                                 trace!(%child_pid, "spawned sub-process");
-                                Ok(())
+                                Ok(handle)
                             }
                             Err(err) => {
                                 err_exit_code = conv_spawn_err_to_exit_code(&err);
@@ -203,10 +202,30 @@ pub fn proc_exec3<M: MemorySize>(
                 ctx.data_mut().vfork = Some(vfork);
                 return Ok(e);
             }
-            Ok(()) => {
+            Ok(task_handle) => {
+                // The accepted exec successor now owns the child's command
+                // lifetime. Retain the in-place vfork lease until its returned
+                // task handle is terminal; monitor-admission failure forces and
+                // waits for terminal state before releasing ownership.
+                if let Err(err) = vfork
+                    .child_execution
+                    .clone()
+                    .monitor(task_handle, &child_tasks)
+                {
+                    error!(%child_pid, "failed to monitor vfork exec successor: {err}");
+                }
+
                 // We spawned a new process - put the parent env back
                 ctx.data_mut().swap_inner(&mut vfork.env);
                 std::mem::swap(ctx.data_mut(), &mut vfork.env);
+                // The ordinary vfork/exec path returns inside the original
+                // parent TaskWasm, so its accepted lease supersedes the
+                // supplemental switch guard. If a deep-sleep continuation
+                // changed that ownership, retain the one guard that remains
+                // authoritative; a later cycle will hand off its duplicate
+                // instead of growing this vector per backend.
+                ctx.data_mut()
+                    .restore_parent_execution_guard(vfork.parent_execution);
 
                 let Some(asyncify_info) = vfork.asyncify else {
                     // vfork without asyncify only forks the WasiEnv, which we have restored
@@ -248,7 +267,7 @@ pub fn proc_exec3<M: MemorySize>(
     // on the new module
     else {
         // Prepare the environment
-        let mut wasi_env = ctx.data().clone();
+        let mut wasi_env = ctx.data_mut().take_for_same_thread_continuation();
         _prepare_wasi(&mut wasi_env, Some(args), envs, None);
 
         // Get a reference to the runtime
@@ -276,29 +295,13 @@ pub fn proc_exec3<M: MemorySize>(
 
         match process {
             Ok(mut process) => {
-                // If we support deep sleeping then we switch to deep sleep mode
-                let env = ctx.data();
-
-                let thread = env.thread.clone();
-
-                // The poller will wait for the process to actually finish
-                let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
-                    process
-                        .wait_finished()
-                        .await
-                        .unwrap_or_else(|_| Errno::Child.into())
-                        .to_native()
-                })?;
-                match res {
-                    AsyncifyAction::Finish(mut ctx, result) => {
-                        // When we arrive here the process should already be terminated
-                        let exit_code = ExitCode::from_native(result);
-                        ctx.data().process.terminate(exit_code);
-                        WasiEnv::process_signals_and_exit(&mut ctx)?;
-                        Err(WasiError::Exit(Errno::Unknown.into()))
-                    }
-                    AsyncifyAction::Unwind => Ok(Errno::Success),
-                }
+                let result = block_on(process.wait_finished())
+                    .unwrap_or_else(|_| Errno::Child.into())
+                    .to_native();
+                let exit_code = ExitCode::from_native(result);
+                ctx.data().process.terminate(exit_code);
+                WasiEnv::process_signals_and_exit(&mut ctx)?;
+                Err(WasiError::Exit(Errno::Unknown.into()))
             }
             Err(err) => {
                 warn!(

@@ -1,7 +1,10 @@
 #![allow(unused)]
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        mpsc,
+    },
 };
 
 use tracing_test::traced_test;
@@ -13,6 +16,7 @@ use crate::{
     meta::FrameSerializationFormat,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use virtual_mio::{InterestHandler, InterestType};
 
 use super::*;
 
@@ -511,6 +515,257 @@ async fn test_connect_tcp_returns_immediately_for_in_progress_connect() {
             );
         }
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[traced_test]
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_tcp_listener_reports_readable_while_accept_backlog_remains() {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct ReadableHandler {
+        sender: mpsc::Sender<InterestType>,
+    }
+
+    impl InterestHandler for ReadableHandler {
+        fn push_interest(&mut self, interest: InterestType) {
+            self.sender.send(interest).ok();
+        }
+
+        fn pop_interest(&mut self, _interest: InterestType) -> bool {
+            false
+        }
+
+        fn has_interest(&self, _interest: InterestType) -> bool {
+            false
+        }
+    }
+
+    let networking = LocalNetworking::new();
+    let mut listener = networking
+        .listen_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let addr = listener.addr_local().unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    listener
+        .set_handler(Box::new(ReadableHandler { sender }))
+        .unwrap();
+
+    let clients: Vec<_> = (0..20).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    receiver
+        .recv_timeout(Duration::from_secs(1))
+        .expect("listener should report first readable accept");
+
+    let mut accepted = Vec::new();
+    for idx in 0..clients.len() {
+        accepted.push(listener.try_accept().unwrap());
+        if idx + 1 < clients.len() {
+            receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("listener should keep reporting readable across a queued burst");
+        }
+    }
+    drop(accepted);
+    drop(clients);
+}
+
+#[cfg(not(target_os = "windows"))]
+#[traced_test]
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_tcp_listener_reports_existing_accept_readiness_on_handler_attach() {
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct ReadableHandler {
+        sender: mpsc::Sender<InterestType>,
+    }
+
+    impl InterestHandler for ReadableHandler {
+        fn push_interest(&mut self, interest: InterestType) {
+            self.sender.send(interest).ok();
+        }
+
+        fn pop_interest(&mut self, _interest: InterestType) -> bool {
+            false
+        }
+
+        fn has_interest(&self, _interest: InterestType) -> bool {
+            false
+        }
+    }
+
+    let networking = LocalNetworking::new();
+    let mut listener = networking
+        .listen_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let addr = listener.addr_local().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    listener
+        .set_handler(Box::new(ReadableHandler { sender }))
+        .unwrap();
+    assert_eq!(
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("listener should report queued accept readiness"),
+        InterestType::Readable
+    );
+    drop(client);
+}
+
+#[cfg(not(target_os = "windows"))]
+#[traced_test]
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_tcp_stream_reports_existing_readiness_on_handler_attach() {
+    use std::io::Write;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct ReadableHandler {
+        sender: mpsc::Sender<InterestType>,
+    }
+
+    impl InterestHandler for ReadableHandler {
+        fn push_interest(&mut self, interest: InterestType) {
+            self.sender.send(interest).ok();
+        }
+
+        fn pop_interest(&mut self, _interest: InterestType) -> bool {
+            false
+        }
+
+        fn has_interest(&self, _interest: InterestType) -> bool {
+            false
+        }
+    }
+
+    let networking = LocalNetworking::new();
+    let mut listener = networking
+        .listen_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let addr = listener.addr_local().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+
+    client.write_all(b"ready-before-handler").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+
+    let (sender, receiver) = mpsc::channel();
+    server
+        .set_handler(Box::new(ReadableHandler { sender }))
+        .unwrap();
+    let mut saw_readable = false;
+    for _ in 0..2 {
+        if receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("stream should report buffered host readiness")
+            == InterestType::Readable
+        {
+            saw_readable = true;
+            break;
+        }
+    }
+    assert!(
+        saw_readable,
+        "stream did not report pre-existing readable data"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[traced_test]
+#[tokio::test]
+#[serial_test::serial]
+async fn test_local_tcp_stream_reissues_readable_after_partial_recv() {
+    use std::io::Write;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct ReadableHandler {
+        sender: mpsc::Sender<InterestType>,
+    }
+
+    impl InterestHandler for ReadableHandler {
+        fn push_interest(&mut self, interest: InterestType) {
+            self.sender.send(interest).ok();
+        }
+
+        fn pop_interest(&mut self, _interest: InterestType) -> bool {
+            false
+        }
+
+        fn has_interest(&self, _interest: InterestType) -> bool {
+            false
+        }
+    }
+
+    let networking = LocalNetworking::new();
+    let mut listener = networking
+        .listen_tcp(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    let addr = listener.addr_local().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    server
+        .set_handler(Box::new(ReadableHandler { sender }))
+        .unwrap();
+
+    client.write_all(&vec![7_u8; 64 * 1024]).unwrap();
+    loop {
+        if receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("stream should report readable data")
+            == InterestType::Readable
+        {
+            break;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    while receiver.try_recv().is_ok() {}
+
+    let mut buf = [MaybeUninit::<u8>::uninit(); 8];
+    assert_eq!(server.try_recv(&mut buf, false).unwrap(), 8);
+    assert_eq!(
+        receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("partial recv should leave the stream readable"),
+        InterestType::Readable
+    );
 }
 
 #[cfg(not(target_os = "windows"))]

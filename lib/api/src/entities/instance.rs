@@ -81,6 +81,72 @@ impl Instance {
         })
     }
 
+    /// Instantiates an instance with only a selected initial export set.
+    ///
+    /// This is an internal runtime optimization for modules with very large
+    /// dynamic-link symbol tables. The native backend retains the complete
+    /// module export metadata for store-aware lookup through
+    /// [`Self::lookup_export`]. Other backends remain eager to preserve their
+    /// existing semantics.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn new_with_export_names(
+        store: &mut impl AsStoreMut,
+        module: &Module,
+        imports: &Imports,
+        export_names: &[&str],
+    ) -> Result<Self, InstantiationError> {
+        let (_inner, exports) = match &store.as_store_mut().inner.store {
+            #[cfg(feature = "sys")]
+            crate::BackendStore::Sys(_) => {
+                let (i, e) = crate::backend::sys::instance::Instance::new_with_export_names(
+                    store,
+                    module,
+                    imports,
+                    export_names,
+                )?;
+                (crate::BackendInstance::Sys(i), e)
+            }
+            #[cfg(feature = "v8")]
+            crate::BackendStore::V8(_) => {
+                let (i, e) = crate::backend::v8::instance::Instance::new(store, module, imports)?;
+                (crate::BackendInstance::V8(i), e)
+            }
+            #[cfg(feature = "js")]
+            crate::BackendStore::Js(_) => {
+                let (i, e) = crate::backend::js::instance::Instance::new(store, module, imports)?;
+                (crate::BackendInstance::Js(i), e)
+            }
+        };
+
+        Ok(Self {
+            _inner,
+            module: module.clone(),
+            exports,
+        })
+    }
+
+    /// Resolves one export using the complete module export table.
+    ///
+    /// For selectively materialized native instances this may allocate the
+    /// corresponding runtime handle on first use. Ordinary eager instances and
+    /// non-native backends return the already materialized export.
+    #[doc(hidden)]
+    pub fn lookup_export(&self, store: &mut impl AsStoreMut, name: &str) -> Option<Extern> {
+        if let Some(export) = self.exports.get_extern(name) {
+            return Some(export.clone());
+        }
+
+        match &self._inner {
+            #[cfg(feature = "sys")]
+            crate::BackendInstance::Sys(instance) => instance.lookup_export(store, name),
+            #[cfg(feature = "v8")]
+            crate::BackendInstance::V8(_) => self.exports.get_extern(name).cloned(),
+            #[cfg(feature = "js")]
+            crate::BackendInstance::Js(_) => self.exports.get_extern(name).cloned(),
+        }
+    }
+
     /// Creates a new `Instance` from a WebAssembly [`Module`] and a
     /// vector of imports.
     ///

@@ -23,6 +23,16 @@ use crate::runtime::module_cache::{FallbackCache, progress::ModuleLoadProgressRe
 ///
 #[async_trait::async_trait]
 pub trait ModuleCache: Debug {
+    /// Whether this cache is the authoritative module closure.
+    ///
+    /// An authoritative cache is a policy boundary rather than an optimization:
+    /// a miss or load error must be returned to the caller without attempting to
+    /// compile the supplied WebAssembly bytes. This is used by sealed,
+    /// precompiled-only runtimes.
+    fn is_authoritative(&self) -> bool {
+        false
+    }
+
     /// Load a module based on its hash.
     async fn load(&self, key: ModuleHash, engine: &Engine) -> Result<Module, CacheError>;
 
@@ -95,6 +105,10 @@ where
     D: Deref<Target = C> + Debug + Send + Sync,
     C: ModuleCache + Send + Sync + ?Sized,
 {
+    fn is_authoritative(&self) -> bool {
+        (**self).is_authoritative()
+    }
+
     async fn load(&self, key: ModuleHash, engine: &Engine) -> Result<Module, CacheError> {
         (**self).load(key, engine).await
     }

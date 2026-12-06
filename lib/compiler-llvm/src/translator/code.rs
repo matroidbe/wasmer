@@ -361,9 +361,8 @@ impl FuncTranslator {
         );
 
         while fcg.state.has_control_frames() {
-            let pos = reader.current_position() as u32;
             let op = reader.read_operator()?;
-            fcg.translate_operator(op, pos)?;
+            fcg.translate_operator(op)?;
         }
 
         fcg.finalize(wasm_fn_type)?;
@@ -445,16 +444,25 @@ impl FuncTranslator {
         target: &Triple,
     ) -> Result<CompiledFunction, CompileError> {
         let func_index = wasm_module.func_index(*local_func_index);
+        let function_body_len = function_body.data.len() as u64;
         let opt_style = if Some(func_index) == self.wasm_apply_data_relocs_fn_index {
             // `__wasm_apply_data_relocs` can become a very large function made up
             // mostly of loads and stores, and even `-O1` can spend significant
             // time optimizing it.
             OptimizationStyle::Disabled
-        } else if function_body.data.len() as u64 > WASM_LARGE_FUNCTION_THRESHOLD {
+        } else if function_body_len > WASM_LARGE_FUNCTION_THRESHOLD {
             OptimizationStyle::ForSize
         } else {
             OptimizationStyle::ForSpeed
         };
+        if function_body_len > WASM_LARGE_FUNCTION_THRESHOLD {
+            tracing::debug!(
+                function = %wasm_module.get_function_name(func_index),
+                body_len = function_body_len,
+                ?opt_style,
+                "selected LLVM optimization style for large function"
+            );
+        }
         let module = self.translate_to_module(
             wasm_module,
             module_translation,
@@ -1247,7 +1255,7 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
             // If this memory access must trap when out of bounds (i.e. it is a memory
             // access written in the user program as opposed to one used by our VM)
             // then mark that it can't be deleted.
-            if let MemoryCache::Static { base_ptr: _ } = self.ctx.memory(
+            if let MemoryCache::Static { .. } = self.ctx.memory(
                 memory_index,
                 self.intrinsics,
                 self.module,
@@ -1739,7 +1747,7 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                     );
                     ptr_to_base
                 }
-                MemoryCache::Static { base_ptr } => base_ptr,
+                MemoryCache::Static { base_ptr, .. } => base_ptr,
             }
         };
         let value_ptr = unsafe {
@@ -1750,6 +1758,160 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 .build_bit_cast(value_ptr, ptr_ty, "mem_value")
                 .map(|v| v.into_pointer_value())
         )
+    }
+
+    fn memory_bulk_parts(
+        &mut self,
+        memory_index: MemoryIndex,
+        label: &str,
+    ) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>), CompileError> {
+        match self.ctx.memory(
+            memory_index,
+            self.intrinsics,
+            self.module,
+            self.memory_styles,
+        )? {
+            MemoryCache::Dynamic {
+                ptr_to_base_ptr,
+                ptr_to_current_length,
+            } => {
+                let base = self.build_dynamic_memory_base(ptr_to_base_ptr, memory_index, label)?;
+                Ok((base, ptr_to_current_length))
+            }
+            MemoryCache::Static {
+                base_ptr,
+                ptr_to_current_length,
+            } => Ok((base_ptr, ptr_to_current_length)),
+        }
+    }
+
+    fn int_value_as_u64(
+        &self,
+        value: IntValue<'ctx>,
+        label: &str,
+    ) -> Result<IntValue<'ctx>, CompileError> {
+        match value.get_type().get_bit_width() {
+            64 => Ok(value),
+            width if width < 64 => Ok(err!(self.builder.build_int_z_extend(
+                value,
+                self.intrinsics.i64_ty,
+                &format!("{label}_zext")
+            ))),
+            width => Err(CompileError::Codegen(format!(
+                "unsupported memory index width {width}"
+            ))),
+        }
+    }
+
+    fn build_memory_range_check(
+        &self,
+        offset: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+        ptr_to_current_length: PointerValue<'ctx>,
+        label: &str,
+    ) -> Result<IntValue<'ctx>, CompileError> {
+        let offset = self.int_value_as_u64(offset, &format!("{label}_offset"))?;
+        let len = self.int_value_as_u64(len, &format!("{label}_len"))?;
+        let current_length = err!(self.builder.build_load(
+            self.intrinsics.i32_ty,
+            ptr_to_current_length,
+            &format!("{label}_current_length")
+        ))
+        .into_int_value();
+        tbaa_label(
+            self.module,
+            self.intrinsics,
+            format!("{label} memory length"),
+            current_length.as_instruction_value().unwrap(),
+        );
+        let current_length = err!(self.builder.build_int_z_extend(
+            current_length,
+            self.intrinsics.i64_ty,
+            &format!("{label}_current_length_zext")
+        ));
+        let offset_in_bounds = err!(self.builder.build_int_compare(
+            IntPredicate::ULE,
+            offset,
+            current_length,
+            &format!("{label}_offset_in_bounds")
+        ));
+        let remaining = err!(self.builder.build_int_sub(
+            current_length,
+            offset,
+            &format!("{label}_remaining")
+        ));
+        let len_in_bounds = err!(self.builder.build_int_compare(
+            IntPredicate::ULE,
+            len,
+            remaining,
+            &format!("{label}_len_in_bounds")
+        ));
+        Ok(err!(self.builder.build_and(
+            offset_in_bounds,
+            len_in_bounds,
+            &format!("{label}_in_bounds")
+        )))
+    }
+
+    fn build_memory_oob_trap(
+        &self,
+        in_bounds: IntValue<'ctx>,
+        label: &str,
+    ) -> Result<(), CompileError> {
+        let in_bounds = err!(self.build_call_with_param_attributes(
+            self.intrinsics.expect_i1,
+            &[
+                in_bounds.into(),
+                self.intrinsics.i1_ty.const_int(1, true).into(),
+            ],
+            &format!("{label}_in_bounds_expect"),
+        ))
+        .try_as_basic_value()
+        .unwrap_basic()
+        .into_int_value();
+
+        let continue_block = self
+            .context
+            .append_basic_block(self.function, &format!("{label}_in_bounds_continue"));
+        let trap_block = self
+            .context
+            .append_basic_block(self.function, &format!("{label}_oob_trap"));
+        err!(
+            self.builder
+                .build_conditional_branch(in_bounds, continue_block, trap_block)
+        );
+
+        self.builder.position_at_end(trap_block);
+        err!(self.build_call_with_param_attributes(
+            self.intrinsics.throw_trap,
+            &[self.intrinsics.trap_memory_oob.into()],
+            "throw",
+        ));
+        err!(self.builder.build_unreachable());
+
+        self.builder.position_at_end(continue_block);
+        Ok(())
+    }
+
+    fn build_dynamic_memory_base(
+        &self,
+        ptr_to_base_ptr: PointerValue<'ctx>,
+        memory_index: MemoryIndex,
+        label: &str,
+    ) -> Result<PointerValue<'ctx>, CompileError> {
+        let base = err!(self.builder.build_load(
+            self.intrinsics.ptr_ty,
+            ptr_to_base_ptr,
+            &format!("{label}_base")
+        ))
+        .into_pointer_value();
+        tbaa_label(
+            self.module,
+            self.intrinsics,
+            format!("memory base_ptr {}", memory_index.as_u32()),
+            base.as_instruction_value().unwrap(),
+        );
+        Ok(base)
     }
 
     fn trap_if_misaligned(
@@ -1952,6 +2114,303 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
         })
     }
 
+    fn emit_indirect_call_from_state(
+        &mut self,
+        sigindex: SignatureIndex,
+        table_index: TableIndex,
+        is_return_call: bool,
+    ) -> Result<Vec<BasicValueEnum<'ctx>>, CompileError> {
+        let func_type = &self.wasm_module.signatures[sigindex];
+        let table = self.wasm_module.tables.get(table_index).unwrap();
+        let local_fixed_funcref_table = self
+            .wasm_module
+            .local_table_index(table_index)
+            .filter(|_| table.is_fixed_funcref_table());
+        let expected_signature_hash = self
+            .intrinsics
+            .i32_ty
+            .const_int(u64::from(self.signature_hashes[sigindex].as_u32()), false);
+
+        let func_index = self.state.pop1()?.into_int_value();
+        let generic_table = if local_fixed_funcref_table.is_none() {
+            Some(
+                self.ctx
+                    .table(table_index, self.intrinsics, self.module, &self.builder)?,
+            )
+        } else {
+            None
+        };
+
+        let table_bound = if local_fixed_funcref_table.is_some() {
+            self.intrinsics
+                .i32_ty
+                .const_int(table.minimum.into(), false)
+        } else {
+            let (_, table_bound) = *generic_table.as_ref().unwrap();
+            err!(self.builder.build_int_truncate(
+                table_bound,
+                self.intrinsics.i32_ty,
+                "truncated_table_bounds",
+            ))
+        };
+
+        let index_in_bounds = err!(self.builder.build_int_compare(
+            IntPredicate::ULT,
+            func_index,
+            table_bound,
+            "index_in_bounds",
+        ));
+
+        let index_in_bounds = self
+            .build_call_with_param_attributes(
+                self.intrinsics.expect_i1,
+                &[
+                    index_in_bounds.into(),
+                    self.intrinsics.i1_ty.const_int(1, false).into(),
+                ],
+                "index_in_bounds_expect",
+            )?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+
+        let in_bounds_continue_block = self
+            .context
+            .append_basic_block(self.function, "in_bounds_continue_block");
+        let not_in_bounds_block = self
+            .context
+            .append_basic_block(self.function, "not_in_bounds_block");
+        err!(self.builder.build_conditional_branch(
+            index_in_bounds,
+            in_bounds_continue_block,
+            not_in_bounds_block,
+        ));
+        self.builder.position_at_end(not_in_bounds_block);
+        self.build_call_with_param_attributes(
+            self.intrinsics.throw_trap,
+            &[self.intrinsics.trap_table_access_oob.into()],
+            "throw",
+        )?;
+        err!(self.builder.build_unreachable());
+        self.builder.position_at_end(in_bounds_continue_block);
+
+        let anyfunc_struct_ptr = if let Some(local_table_index) = local_fixed_funcref_table {
+            let anyfuncs = self.ctx.fixed_funcref_table_anyfuncs(
+                local_table_index,
+                self.intrinsics,
+                &self.builder,
+            )?;
+            unsafe {
+                err!(self.builder.build_in_bounds_gep(
+                    self.intrinsics.anyfunc_ty,
+                    anyfuncs,
+                    &[func_index],
+                    "anyfunc_struct_ptr",
+                ))
+            }
+        } else if table.ty == Type::FuncRef {
+            let anyfuncs = self.ctx.table_anyfuncs(
+                table_index,
+                self.intrinsics,
+                self.module,
+                &self.builder,
+            )?;
+            unsafe {
+                err!(self.builder.build_in_bounds_gep(
+                    self.intrinsics.anyfunc_ty,
+                    anyfuncs,
+                    &[func_index],
+                    "anyfunc_struct_ptr",
+                ))
+            }
+        } else {
+            let (table_base, _) = *generic_table.as_ref().unwrap();
+
+            let casted_table_base = err!(self.builder.build_pointer_cast(
+                table_base,
+                self.context.ptr_type(AddressSpace::default()),
+                "casted_table_base",
+            ));
+
+            let funcref_ptr = unsafe {
+                err!(self.builder.build_in_bounds_gep(
+                    self.intrinsics.ptr_ty,
+                    casted_table_base,
+                    &[func_index],
+                    "funcref_ptr",
+                ))
+            };
+
+            let anyfunc_struct_ptr = err!(self.builder.build_load(
+                self.intrinsics.ptr_ty,
+                funcref_ptr,
+                "anyfunc_struct_ptr",
+            ))
+            .into_pointer_value();
+
+            if !table.readonly {
+                let funcref_not_null = err!(
+                    self.builder
+                        .build_is_not_null(anyfunc_struct_ptr, "null_funcref_check")
+                );
+
+                let funcref_continue_deref_block = self
+                    .context
+                    .append_basic_block(self.function, "funcref_continue_deref_block");
+
+                let funcref_is_null_block = self
+                    .context
+                    .append_basic_block(self.function, "funcref_is_null_block");
+                err!(self.builder.build_conditional_branch(
+                    funcref_not_null,
+                    funcref_continue_deref_block,
+                    funcref_is_null_block,
+                ));
+                self.builder.position_at_end(funcref_is_null_block);
+                self.build_call_with_param_attributes(
+                    self.intrinsics.throw_trap,
+                    &[self.intrinsics.trap_call_indirect_null.into()],
+                    "throw",
+                )?;
+                err!(self.builder.build_unreachable());
+                self.builder.position_at_end(funcref_continue_deref_block);
+            }
+
+            anyfunc_struct_ptr
+        };
+
+        let sig_hash_ptr = self
+            .builder
+            .build_struct_gep(
+                self.intrinsics.anyfunc_ty,
+                anyfunc_struct_ptr,
+                1,
+                "sig_hash_ptr",
+            )
+            .unwrap();
+        let func_ptr_ptr = self
+            .builder
+            .build_struct_gep(
+                self.intrinsics.anyfunc_ty,
+                anyfunc_struct_ptr,
+                0,
+                "func_ptr_ptr",
+            )
+            .unwrap();
+        let (func_ptr, found_signature_hash) = (
+            err!(
+                self.builder
+                    .build_load(self.intrinsics.ptr_ty, func_ptr_ptr, "func_ptr")
+            )
+            .into_pointer_value(),
+            err!(
+                self.builder
+                    .build_load(self.intrinsics.i32_ty, sig_hash_ptr, "sig_hash")
+            )
+            .into_int_value(),
+        );
+
+        let elem_initialized = err!(self.builder.build_is_not_null(func_ptr, ""));
+        let sig_hashes_equal = err!(self.builder.build_int_compare(
+            IntPredicate::EQ,
+            expected_signature_hash,
+            found_signature_hash,
+            "sig_hashes_equal",
+        ));
+
+        let initialized_and_sig_hashes_match = err!(self.builder.build_and(
+            elem_initialized,
+            sig_hashes_equal,
+            ""
+        ));
+
+        let initialized_and_sig_hashes_match = self
+            .build_call_with_param_attributes(
+                self.intrinsics.expect_i1,
+                &[
+                    initialized_and_sig_hashes_match.into(),
+                    self.intrinsics.i1_ty.const_int(1, false).into(),
+                ],
+                "initialized_and_sig_hashes_match_expect",
+            )?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+
+        let continue_block = self
+            .context
+            .append_basic_block(self.function, "continue_block");
+        let sighashes_notequal_block = self
+            .context
+            .append_basic_block(self.function, "sighashes_notequal_block");
+        err!(self.builder.build_conditional_branch(
+            initialized_and_sig_hashes_match,
+            continue_block,
+            sighashes_notequal_block,
+        ));
+
+        self.builder.position_at_end(sighashes_notequal_block);
+        let trap_code = err!(self.builder.build_select(
+            elem_initialized,
+            self.intrinsics.trap_call_indirect_sig,
+            self.intrinsics.trap_call_indirect_null,
+            "",
+        ));
+        self.build_call_with_param_attributes(
+            self.intrinsics.throw_trap,
+            &[trap_code.into()],
+            "throw",
+        )?;
+        err!(self.builder.build_unreachable());
+        self.builder.position_at_end(continue_block);
+
+        let callee_vmctx = if table.readonly {
+            self.ctx.basic().into_pointer_value()
+        } else {
+            let ctx_ptr_ptr = self
+                .builder
+                .build_struct_gep(
+                    self.intrinsics.anyfunc_ty,
+                    anyfunc_struct_ptr,
+                    2,
+                    "ctx_ptr_ptr",
+                )
+                .unwrap();
+            err!(
+                self.builder
+                    .build_load(self.intrinsics.ptr_ty, ctx_ptr_ptr, "ctx_ptr")
+            )
+            .into_pointer_value()
+        };
+
+        let rets = if self.m0_param.is_some() {
+            self.build_m0_indirect_call(
+                table_index.as_u32(),
+                callee_vmctx,
+                func_type,
+                func_ptr,
+                func_index,
+                is_return_call,
+            )?
+        } else {
+            let (call_site, llvm_func_type) =
+                self.build_indirect_call(callee_vmctx, func_type, func_ptr, None, is_return_call)?;
+
+            if is_return_call {
+                self.emit_return_call(call_site, llvm_func_type)?;
+                Vec::new()
+            } else {
+                self.abi
+                    .rets_from_call(&self.builder, self.intrinsics, call_site, func_type)?
+                    .iter()
+                    .copied()
+                    .collect()
+            }
+        };
+
+        Ok(rets)
+    }
+
     fn build_m0_indirect_call(
         &mut self,
         table_index: u32,
@@ -1960,14 +2419,40 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
         func_ptr: PointerValue<'ctx>,
         func_index: IntValue<'ctx>,
         is_return_call: bool,
-    ) -> Result<(), CompileError> {
-        let Some(m0) = self.m0_param else {
+    ) -> Result<Vec<BasicValueEnum<'ctx>>, CompileError> {
+        if self.m0_param.is_none() {
             return Err(CompileError::Codegen(
                 "Call to build_m0_indirect_call without m0 parameter!".to_string(),
             ));
-        };
+        }
 
         let params = self.state.popn_save_extra(func_type.params().len())?;
+        self.build_m0_indirect_call_with_params(
+            table_index,
+            ctx_ptr,
+            func_type,
+            func_ptr,
+            func_index,
+            is_return_call,
+            &params,
+        )
+    }
+
+    fn build_m0_indirect_call_with_params(
+        &mut self,
+        table_index: u32,
+        ctx_ptr: PointerValue<'ctx>,
+        func_type: &FunctionType,
+        func_ptr: PointerValue<'ctx>,
+        func_index: IntValue<'ctx>,
+        is_return_call: bool,
+        params: &[(BasicValueEnum<'ctx>, ExtraInfo)],
+    ) -> Result<Vec<BasicValueEnum<'ctx>>, CompileError> {
+        let Some(m0) = self.m0_param else {
+            return Err(CompileError::Codegen(
+                "Call to build_m0_indirect_call_with_params without m0 parameter!".to_string(),
+            ));
+        };
 
         let mut local_func_indices = vec![];
         let mut foreign_func_indices = vec![];
@@ -2082,20 +2567,22 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
             };
 
             if is_return_call {
-                return Ok(());
+                return Ok(Vec::new());
             }
 
             self.builder
                 .position_at_end(cont.expect("non-return call requires cont"));
 
+            let mut rets = Vec::with_capacity(foreign_rets.len());
             for i in 0..foreign_rets.len() {
                 let f_i = foreign_rets[i];
                 let l_i = local_rets[i];
                 let ty = f_i.get_type();
                 let v = err!(self.builder.build_phi(ty, ""));
                 v.add_incoming(&[(&f_i, foreign_idx_block), (&l_i, local_idx_block)]);
-                self.state.push1(v.as_basic_value());
+                rets.push(v.as_basic_value());
             }
+            Ok(rets)
         } else if foreign_func_indices.is_empty() {
             let (call_site, llvm_func_type) = self.build_indirect_call_with_params(
                 ctx_ptr,
@@ -2108,11 +2595,14 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
 
             if is_return_call {
                 self.emit_return_call(call_site, llvm_func_type)?;
+                Ok(Vec::new())
             } else {
-                self.abi
+                Ok(self
+                    .abi
                     .rets_from_call(&self.builder, self.intrinsics, call_site, func_type)?
                     .iter()
-                    .for_each(|ret| self.state.push1(*ret));
+                    .copied()
+                    .collect())
             }
         } else {
             let (call_site, llvm_func_type) = self.build_indirect_call_with_params(
@@ -2125,15 +2615,16 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
             )?;
             if is_return_call {
                 self.emit_return_call(call_site, llvm_func_type)?;
+                Ok(Vec::new())
             } else {
-                self.abi
+                Ok(self
+                    .abi
                     .rets_from_call(&self.builder, self.intrinsics, call_site, func_type)?
                     .iter()
-                    .for_each(|ret| self.state.push1(*ret));
+                    .copied()
+                    .collect())
             }
         }
-
-        Ok(())
     }
 
     fn build_indirect_call(
@@ -2965,8 +3456,6 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
     // Basic instructions.
     // https://github.com/sunfishcode/wasm-reference-manual/blob/master/WebAssembly.md#basic-instructions
     fn translate_basic_operator(&mut self, op: Operator) -> Result<(), CompileError> {
-        let vmctx = &self.ctx.basic().into_pointer_value();
-
         match op {
             Operator::Nop => {
                 // Do nothing.
@@ -3476,300 +3965,14 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 let is_return_call = matches!(op, Operator::ReturnCallIndirect { .. });
                 let sigindex = SignatureIndex::from_u32(type_index);
                 let table_index = TableIndex::from_u32(table_index);
-                let func_type = &self.wasm_module.signatures[sigindex];
-                let table = self.wasm_module.tables.get(table_index).unwrap();
-                let local_fixed_funcref_table = self
-                    .wasm_module
-                    .local_table_index(table_index)
-                    .filter(|_| table.is_fixed_funcref_table());
-                let expected_signature_hash = self
-                    .intrinsics
-                    .i32_ty
-                    .const_int(u64::from(self.signature_hashes[sigindex].as_u32()), false);
-
-                let func_index = self.state.pop1()?.into_int_value();
-                let generic_table = if local_fixed_funcref_table.is_none() {
-                    Some(self.ctx.table(
-                        table_index,
-                        self.intrinsics,
-                        self.module,
-                        &self.builder,
-                    )?)
-                } else {
-                    None
-                };
-
-                let table_bound = if local_fixed_funcref_table.is_some() {
-                    self.intrinsics
-                        .i32_ty
-                        .const_int(table.minimum.into(), false)
-                } else {
-                    let (_, table_bound) = *generic_table.as_ref().unwrap();
-                    err!(self.builder.build_int_truncate(
-                        table_bound,
-                        self.intrinsics.i32_ty,
-                        "truncated_table_bounds",
-                    ))
-                };
-
-                // First, check if the index is outside of the table bounds.
-                let index_in_bounds = err!(self.builder.build_int_compare(
-                    IntPredicate::ULT,
-                    func_index,
-                    table_bound,
-                    "index_in_bounds",
-                ));
-
-                let index_in_bounds = self
-                    .build_call_with_param_attributes(
-                        self.intrinsics.expect_i1,
-                        &[
-                            index_in_bounds.into(),
-                            self.intrinsics.i1_ty.const_int(1, false).into(),
-                        ],
-                        "index_in_bounds_expect",
-                    )?
-                    .try_as_basic_value()
-                    .unwrap_basic()
-                    .into_int_value();
-
-                let in_bounds_continue_block = self
-                    .context
-                    .append_basic_block(self.function, "in_bounds_continue_block");
-                let not_in_bounds_block = self
-                    .context
-                    .append_basic_block(self.function, "not_in_bounds_block");
-                err!(self.builder.build_conditional_branch(
-                    index_in_bounds,
-                    in_bounds_continue_block,
-                    not_in_bounds_block,
-                ));
-                self.builder.position_at_end(not_in_bounds_block);
-                self.build_call_with_param_attributes(
-                    self.intrinsics.throw_trap,
-                    &[self.intrinsics.trap_table_access_oob.into()],
-                    "throw",
-                )?;
-                err!(self.builder.build_unreachable());
-                self.builder.position_at_end(in_bounds_continue_block);
-
-                let anyfunc_struct_ptr = if let Some(local_table_index) = local_fixed_funcref_table
-                {
-                    let anyfuncs = self.ctx.fixed_funcref_table_anyfuncs(
-                        local_table_index,
-                        self.intrinsics,
-                        &self.builder,
-                    )?;
-                    unsafe {
-                        err!(self.builder.build_in_bounds_gep(
-                            self.intrinsics.anyfunc_ty,
-                            anyfuncs,
-                            &[func_index],
-                            "anyfunc_struct_ptr",
-                        ))
-                    }
-                } else {
-                    let (table_base, _) = *generic_table.as_ref().unwrap();
-
-                    // We assume the table has the `funcref` (pointer to `anyfunc`)
-                    // element type.
-                    let casted_table_base = err!(self.builder.build_pointer_cast(
-                        table_base,
-                        self.context.ptr_type(AddressSpace::default()),
-                        "casted_table_base",
-                    ));
-
-                    let funcref_ptr = unsafe {
-                        err!(self.builder.build_in_bounds_gep(
-                            self.intrinsics.ptr_ty,
-                            casted_table_base,
-                            &[func_index],
-                            "funcref_ptr",
-                        ))
-                    };
-
-                    // a funcref (pointer to `anyfunc`)
-                    let anyfunc_struct_ptr = err!(self.builder.build_load(
-                        self.intrinsics.ptr_ty,
-                        funcref_ptr,
-                        "anyfunc_struct_ptr",
-                    ))
-                    .into_pointer_value();
-
-                    if !table.readonly {
-                        // trap if we're trying to call a null funcref
-                        let funcref_not_null = err!(
-                            self.builder
-                                .build_is_not_null(anyfunc_struct_ptr, "null_funcref_check")
-                        );
-
-                        let funcref_continue_deref_block = self
-                            .context
-                            .append_basic_block(self.function, "funcref_continue_deref_block");
-
-                        let funcref_is_null_block = self
-                            .context
-                            .append_basic_block(self.function, "funcref_is_null_block");
-                        err!(self.builder.build_conditional_branch(
-                            funcref_not_null,
-                            funcref_continue_deref_block,
-                            funcref_is_null_block,
-                        ));
-                        self.builder.position_at_end(funcref_is_null_block);
-                        self.build_call_with_param_attributes(
-                            self.intrinsics.throw_trap,
-                            &[self.intrinsics.trap_call_indirect_null.into()],
-                            "throw",
-                        )?;
-                        err!(self.builder.build_unreachable());
-                        self.builder.position_at_end(funcref_continue_deref_block);
-                    }
-
-                    anyfunc_struct_ptr
-                };
-
-                // Load things from the anyfunc data structure.
-                let sig_hash_ptr = self
-                    .builder
-                    .build_struct_gep(
-                        self.intrinsics.anyfunc_ty,
-                        anyfunc_struct_ptr,
-                        1,
-                        "sig_hash_ptr",
-                    )
-                    .unwrap();
-                let func_ptr_ptr = self
-                    .builder
-                    .build_struct_gep(
-                        self.intrinsics.anyfunc_ty,
-                        anyfunc_struct_ptr,
-                        0,
-                        "func_ptr_ptr",
-                    )
-                    .unwrap();
-                let (func_ptr, found_signature_hash) = (
-                    err!(
-                        self.builder
-                            .build_load(self.intrinsics.ptr_ty, func_ptr_ptr, "func_ptr")
-                    )
-                    .into_pointer_value(),
-                    err!(
-                        self.builder
-                            .build_load(self.intrinsics.i32_ty, sig_hash_ptr, "sig_hash")
-                    )
-                    .into_int_value(),
-                );
-
-                // Next, check if the table element is initialized.
-
-                // TODO: we may not need this check anymore
-                let elem_initialized = err!(self.builder.build_is_not_null(func_ptr, ""));
-
-                // Next, check if the signature id is correct.
-
-                let sig_hashes_equal = err!(self.builder.build_int_compare(
-                    IntPredicate::EQ,
-                    expected_signature_hash,
-                    found_signature_hash,
-                    "sig_hashes_equal",
-                ));
-
-                let initialized_and_sig_hashes_match = err!(self.builder.build_and(
-                    elem_initialized,
-                    sig_hashes_equal,
-                    ""
-                ));
-
-                // Tell llvm that the expected and found signature hashes should match.
-                let initialized_and_sig_hashes_match = self
-                    .build_call_with_param_attributes(
-                        self.intrinsics.expect_i1,
-                        &[
-                            initialized_and_sig_hashes_match.into(),
-                            self.intrinsics.i1_ty.const_int(1, false).into(),
-                        ],
-                        "initialized_and_sig_hashes_match_expect",
-                    )?
-                    .try_as_basic_value()
-                    .unwrap_basic()
-                    .into_int_value();
-
-                let continue_block = self
-                    .context
-                    .append_basic_block(self.function, "continue_block");
-                let sighashes_notequal_block = self
-                    .context
-                    .append_basic_block(self.function, "sighashes_notequal_block");
-                err!(self.builder.build_conditional_branch(
-                    initialized_and_sig_hashes_match,
-                    continue_block,
-                    sighashes_notequal_block,
-                ));
-
-                self.builder.position_at_end(sighashes_notequal_block);
-                let trap_code = err!(self.builder.build_select(
-                    elem_initialized,
-                    self.intrinsics.trap_call_indirect_sig,
-                    self.intrinsics.trap_call_indirect_null,
-                    "",
-                ));
-                self.build_call_with_param_attributes(
-                    self.intrinsics.throw_trap,
-                    &[trap_code.into()],
-                    "throw",
-                )?;
-                err!(self.builder.build_unreachable());
-                self.builder.position_at_end(continue_block);
-
-                let callee_vmctx = if table.readonly {
-                    *vmctx
-                } else {
-                    let ctx_ptr_ptr = self
-                        .builder
-                        .build_struct_gep(
-                            self.intrinsics.anyfunc_ty,
-                            anyfunc_struct_ptr,
-                            2,
-                            "ctx_ptr_ptr",
-                        )
-                        .unwrap();
-                    err!(
-                        self.builder
-                            .build_load(self.intrinsics.ptr_ty, ctx_ptr_ptr, "ctx_ptr")
-                    )
-                    .into_pointer_value()
-                };
-
-                if self.m0_param.is_some() {
-                    self.build_m0_indirect_call(
-                        table_index.as_u32(),
-                        callee_vmctx,
-                        func_type,
-                        func_ptr,
-                        func_index,
-                        is_return_call,
-                    )?;
-                } else {
-                    let (call_site, llvm_func_type) = self.build_indirect_call(
-                        callee_vmctx,
-                        func_type,
-                        func_ptr,
-                        None,
-                        is_return_call,
-                    )?;
-
-                    if is_return_call {
-                        self.emit_return_call(call_site, llvm_func_type)?;
-                    } else {
-                        self.abi
-                            .rets_from_call(&self.builder, self.intrinsics, call_site, func_type)?
-                            .iter()
-                            .for_each(|ret| self.state.push1(*ret));
-                    }
-                }
-
+                let rets =
+                    self.emit_indirect_call_from_state(sigindex, table_index, is_return_call)?;
                 if is_return_call {
                     self.state.reachable = false;
+                } else {
+                    for ret in rets {
+                        self.state.push1(ret);
+                    }
                 }
             }
             _ => unreachable!(),
@@ -5289,13 +5492,14 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 let (v1, v2) = (v1.into_int_value(), v2.into_int_value());
                 let mask = self.intrinsics.i32_ty.const_int(31u64, false);
                 let v2 = err!(self.builder.build_and(v2, mask, ""));
-                let lhs = err!(self.builder.build_left_shift(v1, v2, ""));
-                let rhs = {
-                    let negv2 = err!(self.builder.build_int_neg(v2, ""));
-                    let rhs = err!(self.builder.build_and(negv2, mask, ""));
-                    err!(self.builder.build_right_shift(v1, rhs, false, ""))
-                };
-                let res = err!(self.builder.build_or(lhs, rhs, ""));
+                let res = self
+                    .build_call_with_param_attributes(
+                        self.intrinsics.fshl_i32,
+                        &[v1.into(), v1.into(), v2.into()],
+                        "",
+                    )?
+                    .try_as_basic_value()
+                    .unwrap_basic();
                 self.state.push1(res);
             }
             Operator::I64Rotl => {
@@ -5305,13 +5509,14 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 let (v1, v2) = (v1.into_int_value(), v2.into_int_value());
                 let mask = self.intrinsics.i64_ty.const_int(63u64, false);
                 let v2 = err!(self.builder.build_and(v2, mask, ""));
-                let lhs = err!(self.builder.build_left_shift(v1, v2, ""));
-                let rhs = {
-                    let negv2 = err!(self.builder.build_int_neg(v2, ""));
-                    let rhs = err!(self.builder.build_and(negv2, mask, ""));
-                    err!(self.builder.build_right_shift(v1, rhs, false, ""))
-                };
-                let res = err!(self.builder.build_or(lhs, rhs, ""));
+                let res = self
+                    .build_call_with_param_attributes(
+                        self.intrinsics.fshl_i64,
+                        &[v1.into(), v1.into(), v2.into()],
+                        "",
+                    )?
+                    .try_as_basic_value()
+                    .unwrap_basic();
                 self.state.push1(res);
             }
             Operator::I32Rotr => {
@@ -5321,13 +5526,14 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 let (v1, v2) = (v1.into_int_value(), v2.into_int_value());
                 let mask = self.intrinsics.i32_ty.const_int(31u64, false);
                 let v2 = err!(self.builder.build_and(v2, mask, ""));
-                let lhs = err!(self.builder.build_right_shift(v1, v2, false, ""));
-                let rhs = {
-                    let negv2 = err!(self.builder.build_int_neg(v2, ""));
-                    let rhs = err!(self.builder.build_and(negv2, mask, ""));
-                    err!(self.builder.build_left_shift(v1, rhs, ""))
-                };
-                let res = err!(self.builder.build_or(lhs, rhs, ""));
+                let res = self
+                    .build_call_with_param_attributes(
+                        self.intrinsics.fshr_i32,
+                        &[v1.into(), v1.into(), v2.into()],
+                        "",
+                    )?
+                    .try_as_basic_value()
+                    .unwrap_basic();
                 self.state.push1(res);
             }
             Operator::I64Rotr => {
@@ -5337,13 +5543,14 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 let (v1, v2) = (v1.into_int_value(), v2.into_int_value());
                 let mask = self.intrinsics.i64_ty.const_int(63u64, false);
                 let v2 = err!(self.builder.build_and(v2, mask, ""));
-                let lhs = err!(self.builder.build_right_shift(v1, v2, false, ""));
-                let rhs = {
-                    let negv2 = err!(self.builder.build_int_neg(v2, ""));
-                    let rhs = err!(self.builder.build_and(negv2, mask, ""));
-                    err!(self.builder.build_left_shift(v1, rhs, ""))
-                };
-                let res = err!(self.builder.build_or(lhs, rhs, ""));
+                let res = self
+                    .build_call_with_param_attributes(
+                        self.intrinsics.fshr_i64,
+                        &[v1.into(), v1.into(), v2.into()],
+                        "",
+                    )?
+                    .try_as_basic_value()
+                    .unwrap_basic();
                 self.state.push1(res);
             }
             Operator::I32Clz => {
@@ -9650,7 +9857,11 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
             Operator::V128Load { ref memarg } => {
                 let offset = self.state.pop1()?.into_int_value();
                 let result =
-                    self.build_annotated_load(self.intrinsics.i128_ty, offset, memarg, 1)?;
+                    self.build_annotated_load(self.intrinsics.i64x2_ty, offset, memarg, 1)?;
+                let result = err!(
+                    self.builder
+                        .build_bit_cast(result, self.intrinsics.i128_ty, "")
+                );
                 self.state.push1(result);
             }
             Operator::V128Load8Lane { ref memarg, lane } => {
@@ -9735,8 +9946,9 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
             Operator::V128Store { ref memarg } => {
                 let (v, i) = self.state.pop1_extra()?;
                 let v = self.apply_pending_canonicalization(v, i)?;
+                let v = err!(self.builder.build_bit_cast(v, self.intrinsics.i64x2_ty, ""));
                 let offset = self.state.pop1()?.into_int_value();
-                self.build_annotated_store(self.intrinsics.i128_ty, offset, v, memarg, 1)?;
+                self.build_annotated_store(self.intrinsics.i64x2_ty, offset, v, memarg, 1)?;
             }
             Operator::V128Store8Lane { ref memarg, lane } => {
                 let (v, i) = self.state.pop1_extra()?;
@@ -10570,54 +10782,107 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
                 )?;
             }
             Operator::MemoryCopy { dst_mem, src_mem } => {
-                // ignored until we support multiple memories
-                let _dst = dst_mem;
-                let (memory_copy, src) = if let Some(local_memory_index) = self
-                    .wasm_module
-                    .local_memory_index(MemoryIndex::from_u32(src_mem))
-                {
-                    (self.intrinsics.memory_copy, local_memory_index.as_u32())
-                } else {
-                    (self.intrinsics.imported_memory_copy, src_mem)
-                };
-
                 let (dest_pos, src_pos, len) = self.state.pop3()?;
-                let src_index = self.intrinsics.i32_ty.const_int(src.into(), false);
-                self.build_call_with_param_attributes(
-                    memory_copy,
-                    &[
-                        vmctx.as_basic_value_enum().into(),
-                        src_index.into(),
-                        dest_pos.into(),
-                        src_pos.into(),
-                        len.into(),
-                    ],
-                    "",
+                let dst_memory_index = MemoryIndex::from_u32(dst_mem);
+                let src_memory_index = MemoryIndex::from_u32(src_mem);
+
+                let (dst_base, dst_current_length) =
+                    self.memory_bulk_parts(dst_memory_index, "memory_copy_dst")?;
+                let (src_base, src_current_length) =
+                    self.memory_bulk_parts(src_memory_index, "memory_copy_src")?;
+
+                let dest_pos = dest_pos.into_int_value();
+                let src_pos = src_pos.into_int_value();
+                let len = len.into_int_value();
+
+                let dst_in_bounds = self.build_memory_range_check(
+                    dest_pos,
+                    len,
+                    dst_current_length,
+                    "memory_copy_dst",
                 )?;
+                let src_in_bounds = self.build_memory_range_check(
+                    src_pos,
+                    len,
+                    src_current_length,
+                    "memory_copy_src",
+                )?;
+                let in_bounds = err!(self.builder.build_and(
+                    dst_in_bounds,
+                    src_in_bounds,
+                    "memory_copy_in_bounds"
+                ));
+                self.build_memory_oob_trap(in_bounds, "memory_copy")?;
+
+                let dest_offset = err!(self.builder.build_int_z_extend(
+                    dest_pos,
+                    self.intrinsics.i64_ty,
+                    "memory_copy_dst_offset"
+                ));
+                let src_offset = err!(self.builder.build_int_z_extend(
+                    src_pos,
+                    self.intrinsics.i64_ty,
+                    "memory_copy_src_offset"
+                ));
+                let dst = unsafe {
+                    err!(self.builder.build_gep(
+                        self.intrinsics.i8_ty,
+                        dst_base,
+                        &[dest_offset],
+                        "memory_copy_dst_ptr"
+                    ))
+                };
+                let src = unsafe {
+                    err!(self.builder.build_gep(
+                        self.intrinsics.i8_ty,
+                        src_base,
+                        &[src_offset],
+                        "memory_copy_src_ptr"
+                    ))
+                };
+                let len = err!(self.builder.build_int_z_extend(
+                    len,
+                    self.intrinsics.i64_ty,
+                    "memory_copy_len"
+                ));
+                err!(self.builder.build_memmove(dst, 1, src, 1, len));
             }
             Operator::MemoryFill { mem } => {
-                let (memory_fill, mem) = if let Some(local_memory_index) = self
-                    .wasm_module
-                    .local_memory_index(MemoryIndex::from_u32(mem))
-                {
-                    (self.intrinsics.memory_fill, local_memory_index.as_u32())
-                } else {
-                    (self.intrinsics.imported_memory_fill, mem)
-                };
-
                 let (dst, val, len) = self.state.pop3()?;
-                let mem_index = self.intrinsics.i32_ty.const_int(mem.into(), false);
-                self.build_call_with_param_attributes(
-                    memory_fill,
-                    &[
-                        vmctx.as_basic_value_enum().into(),
-                        mem_index.into(),
-                        dst.into(),
-                        val.into(),
-                        len.into(),
-                    ],
-                    "",
-                )?;
+                let memory_index = MemoryIndex::from_u32(mem);
+
+                let (base, current_length) = self.memory_bulk_parts(memory_index, "memory_fill")?;
+                let dst = dst.into_int_value();
+                let val = val.into_int_value();
+                let len = len.into_int_value();
+                let in_bounds =
+                    self.build_memory_range_check(dst, len, current_length, "memory_fill")?;
+                self.build_memory_oob_trap(in_bounds, "memory_fill")?;
+
+                let dst_offset = err!(self.builder.build_int_z_extend(
+                    dst,
+                    self.intrinsics.i64_ty,
+                    "memory_fill_offset"
+                ));
+                let dst = unsafe {
+                    err!(self.builder.build_gep(
+                        self.intrinsics.i8_ty,
+                        base,
+                        &[dst_offset],
+                        "memory_fill_ptr"
+                    ))
+                };
+                let val = err!(self.builder.build_int_truncate(
+                    val,
+                    self.intrinsics.i8_ty,
+                    "memory_fill_val"
+                ));
+                let len = err!(self.builder.build_int_z_extend(
+                    len,
+                    self.intrinsics.i64_ty,
+                    "memory_fill_len"
+                ));
+                err!(self.builder.build_memset(dst, 1, val, len));
             }
             _ => unreachable!(),
         }
@@ -10630,13 +10895,15 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
 
         match op {
             Operator::AtomicFence => {
-                // Fence is a nop.
-                //
-                // Fence was added to preserve information about fences from
-                // source languages. If in the future Wasm extends the memory
-                // model, and if we hadn't recorded what fences used to be there,
-                // it would lead to data races that weren't present in the
-                // original source language.
+                // WASIX can remap the same file-backed PostgreSQL region into
+                // multiple Wasm instances. Preserve source-language fences for
+                // that cross-instance memory, which is stronger than the
+                // ordinary single-shared-memory Wasm execution model.
+                err!(self.builder.build_fence(
+                    AtomicOrdering::SequentiallyConsistent,
+                    false,
+                    "atomic_fence"
+                ));
             }
             Operator::I32AtomicLoad { ref memarg } => {
                 let offset = self.state.pop1()?.into_int_value();
@@ -11984,7 +12251,7 @@ impl<'ctx> LLVMFunctionCodeGenerator<'ctx, '_> {
         Ok(())
     }
 
-    fn translate_operator(&mut self, op: Operator, _source_loc: u32) -> Result<(), CompileError> {
+    fn translate_operator(&mut self, op: Operator) -> Result<(), CompileError> {
         //let opcode_offset: Option<usize> = None;
 
         if !self.state.reachable {

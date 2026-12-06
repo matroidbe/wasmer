@@ -396,13 +396,10 @@ impl InodeSocket {
         &self,
         tasks: &dyn VirtualTaskManager,
         net: &dyn VirtualNetworking,
-        _backlog: usize,
+        backlog: usize,
     ) -> Result<Option<InodeSocket>, Errno> {
-        let timeout = self
-            .opt_time(TimeType::AcceptTimeout)
-            .ok()
-            .flatten()
-            .unwrap_or(Duration::from_secs(30));
+        let accept_timeout = self.opt_time(TimeType::AcceptTimeout).ok().flatten();
+        let listen_timeout = accept_timeout.unwrap_or(Duration::from_secs(30));
 
         let socket = {
             let inner = self.inner.protected.read().unwrap();
@@ -419,7 +416,7 @@ impl InodeSocket {
                         let reuse_addr = props.reuse_addr;
                         drop(inner);
 
-                        net.listen_tcp(addr, only_v6, reuse_port, reuse_addr)
+                        net.listen_tcp_with_backlog(addr, only_v6, reuse_port, reuse_addr, backlog)
                     }
                     ty => {
                         tracing::warn!(
@@ -441,7 +438,7 @@ impl InodeSocket {
                         let reuse_addr = props.reuse_addr;
                         drop(inner);
 
-                        net.listen_tcp(addr, only_v6, reuse_port, reuse_addr)
+                        net.listen_tcp_with_backlog(addr, only_v6, reuse_port, reuse_addr, backlog)
                     }
                     ty => {
                         tracing::warn!(
@@ -481,10 +478,10 @@ impl InodeSocket {
                 let socket = socket.map_err(net_error_into_wasi_err)?;
                 Ok(Some(InodeSocket::new(InodeSocketKind::TcpListener {
                     socket,
-                    accept_timeout: Some(timeout),
+                    accept_timeout,
                 })))
             },
-            _ = tasks.sleep_now(timeout) => Err(Errno::Timedout)
+            _ = tasks.sleep_now(listen_timeout) => Err(Errno::Timedout)
         }
     }
 
@@ -497,20 +494,11 @@ impl InodeSocket {
         struct SocketAccepter<'a> {
             sock: &'a InodeSocket,
             nonblocking: bool,
-            handler_registered: bool,
-        }
-        impl Drop for SocketAccepter<'_> {
-            fn drop(&mut self) {
-                if self.handler_registered {
-                    let mut inner = self.sock.inner.protected.write().unwrap();
-                    inner.remove_handler();
-                }
-            }
         }
         impl Future for SocketAccepter<'_> {
             type Output = Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr), Errno>;
             fn poll(
-                mut self: Pin<&mut Self>,
+                self: Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
             ) -> std::task::Poll<Self::Output> {
                 loop {
@@ -521,16 +509,17 @@ impl InodeSocket {
                             Err(NetworkError::WouldBlock) if self.nonblocking => {
                                 Poll::Ready(Err(Errno::Again))
                             }
-                            Err(NetworkError::WouldBlock) if !self.handler_registered => {
-                                let res = socket.set_handler(cx.waker().into());
-                                if let Err(err) = res {
-                                    return Poll::Ready(Err(net_error_into_wasi_err(err)));
+                            Err(NetworkError::WouldBlock) => {
+                                match socket.poll_read_ready(cx) {
+                                    Poll::Ready(Ok(_)) => {}
+                                    Poll::Ready(Err(err)) => {
+                                        return Poll::Ready(Err(net_error_into_wasi_err(err)));
+                                    }
+                                    Poll::Pending => return Poll::Pending,
                                 }
                                 drop(inner);
-                                self.handler_registered = true;
                                 continue;
                             }
-                            Err(NetworkError::WouldBlock) => Poll::Pending,
                             Err(err) => Poll::Ready(Err(net_error_into_wasi_err(err))),
                         },
                         InodeSocketKind::PreSocket { .. } => Poll::Ready(Err(Errno::Notconn)),
@@ -543,7 +532,6 @@ impl InodeSocket {
         let acceptor = SocketAccepter {
             sock: self,
             nonblocking,
-            handler_registered: false,
         };
         if let Some(timeout) = timeout {
             tokio::select! {
@@ -1114,6 +1102,69 @@ impl InodeSocket {
         }
     }
 
+    pub fn try_send_now(&self, buf: &[u8]) -> Result<usize, Errno> {
+        let mut inner = self.inner.protected.write().unwrap();
+        let res = {
+            match &mut inner.kind {
+                InodeSocketKind::Raw(socket) => socket.try_send(buf),
+                InodeSocketKind::TcpStream { socket, .. } => socket.try_send(buf),
+                InodeSocketKind::UdpSocket { socket, peer } => {
+                    if let Some(peer) = peer {
+                        socket.try_send_to(buf, *peer)
+                    } else {
+                        Err(NetworkError::NotConnected)
+                    }
+                }
+                InodeSocketKind::PreSocket { .. } => return Err(Errno::Notconn),
+                InodeSocketKind::RemoteSocket { is_dead, .. } => match is_dead {
+                    true => return Err(Errno::Connreset),
+                    false => return Ok(buf.len()),
+                },
+                _ => return Err(Errno::Notsup),
+            }
+        };
+        match res {
+            Ok(amt) => Ok(amt),
+            Err(NetworkError::WouldBlock) => Err(Errno::Again),
+            Err(err) => Err(net_error_into_wasi_err(err)),
+        }
+    }
+
+    pub fn try_recv_now(&self, buf: &mut [MaybeUninit<u8>], peek: bool) -> Result<usize, Errno> {
+        let mut inner = self.inner.protected.write().unwrap();
+        let res = {
+            match &mut inner.kind {
+                InodeSocketKind::Raw(socket) => socket.try_recv(buf, peek),
+                InodeSocketKind::TcpStream { socket, .. } => socket.try_recv(buf, peek),
+                InodeSocketKind::UdpSocket { socket, peer } => {
+                    if let Some(peer) = peer {
+                        match socket.try_recv_from(buf, peek) {
+                            Ok((amt, addr)) if addr == *peer => Ok(amt),
+                            Ok(_) => Err(NetworkError::WouldBlock),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        match socket.try_recv_from(buf, peek) {
+                            Ok((amt, _)) => Ok(amt),
+                            Err(err) => Err(err),
+                        }
+                    }
+                }
+                InodeSocketKind::RemoteSocket { is_dead, .. } => match is_dead {
+                    true => return Ok(0),
+                    false => return Err(Errno::Again),
+                },
+                InodeSocketKind::PreSocket { .. } => return Err(Errno::Notconn),
+                _ => return Err(Errno::Notsup),
+            }
+        };
+        match res {
+            Ok(amt) => Ok(amt),
+            Err(NetworkError::WouldBlock) => Err(Errno::Again),
+            Err(err) => Err(net_error_into_wasi_err(err)),
+        }
+    }
+
     pub async fn send(
         &self,
         tasks: &dyn VirtualTaskManager,
@@ -1125,59 +1176,51 @@ impl InodeSocket {
             inner: &'a InodeSocketInner,
             data: &'b [u8],
             nonblocking: bool,
-            handler_registered: bool,
-        }
-        impl Drop for SocketSender<'_, '_> {
-            fn drop(&mut self) {
-                if self.handler_registered {
-                    let mut inner = self.inner.protected.write().unwrap();
-                    inner.remove_handler();
-                }
-            }
         }
         impl Future for SocketSender<'_, '_> {
             type Output = Result<usize, Errno>;
-            fn poll(
-                mut self: Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> Poll<Self::Output> {
+            fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
                 loop {
                     let mut inner = self.inner.protected.write().unwrap();
-                    let res = match &mut inner.kind {
-                        InodeSocketKind::Raw(socket) => socket.try_send(self.data),
-                        InodeSocketKind::TcpStream { socket, .. } => socket.try_send(self.data),
-                        InodeSocketKind::UdpSocket { socket, peer } => {
-                            if let Some(peer) = peer {
-                                socket.try_send_to(self.data, *peer)
-                            } else {
-                                Err(NetworkError::NotConnected)
+                    let res = {
+                        match &mut inner.kind {
+                            InodeSocketKind::Raw(socket) => socket.try_send(self.data),
+                            InodeSocketKind::TcpStream { socket, .. } => socket.try_send(self.data),
+                            InodeSocketKind::UdpSocket { socket, peer } => {
+                                if let Some(peer) = peer {
+                                    socket.try_send_to(self.data, *peer)
+                                } else {
+                                    Err(NetworkError::NotConnected)
+                                }
                             }
+                            InodeSocketKind::PreSocket { .. } => {
+                                return Poll::Ready(Err(Errno::Notconn));
+                            }
+                            InodeSocketKind::RemoteSocket { is_dead, .. } => {
+                                return match is_dead {
+                                    true => Poll::Ready(Err(Errno::Connreset)),
+                                    false => Poll::Ready(Ok(self.data.len())),
+                                };
+                            }
+                            _ => return Poll::Ready(Err(Errno::Notsup)),
                         }
-                        InodeSocketKind::PreSocket { .. } => {
-                            return Poll::Ready(Err(Errno::Notconn));
-                        }
-                        InodeSocketKind::RemoteSocket { is_dead, .. } => {
-                            return match is_dead {
-                                true => Poll::Ready(Err(Errno::Connreset)),
-                                false => Poll::Ready(Ok(self.data.len())),
-                            };
-                        }
-                        _ => return Poll::Ready(Err(Errno::Notsup)),
                     };
                     return match res {
                         Ok(amt) => Poll::Ready(Ok(amt)),
                         Err(NetworkError::WouldBlock) if self.nonblocking => {
                             Poll::Ready(Err(Errno::Again))
                         }
-                        Err(NetworkError::WouldBlock) if !self.handler_registered => {
-                            inner
-                                .set_handler(cx.waker().into())
-                                .map_err(net_error_into_wasi_err)?;
+                        Err(NetworkError::WouldBlock) => {
+                            match inner.poll_write_ready(cx) {
+                                Poll::Ready(Ok(_)) => {}
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(crate::utils::map_io_err(err)));
+                                }
+                                Poll::Pending => return Poll::Pending,
+                            }
                             drop(inner);
-                            self.handler_registered = true;
                             continue;
                         }
-                        Err(NetworkError::WouldBlock) => Poll::Pending,
                         Err(err) => Poll::Ready(Err(net_error_into_wasi_err(err))),
                     };
                 }
@@ -1188,7 +1231,6 @@ impl InodeSocket {
             inner: &self.inner,
             data: buf,
             nonblocking,
-            handler_registered: false,
         };
         if let Some(timeout) = timeout {
             tokio::select! {
@@ -1213,55 +1255,49 @@ impl InodeSocket {
             data: &'b [u8],
             addr: SocketAddr,
             nonblocking: bool,
-            handler_registered: bool,
-        }
-        impl Drop for SocketSender<'_, '_> {
-            fn drop(&mut self) {
-                if self.handler_registered {
-                    let mut inner = self.inner.protected.write().unwrap();
-                    inner.remove_handler();
-                }
-            }
         }
         impl Future for SocketSender<'_, '_> {
             type Output = Result<usize, Errno>;
-            fn poll(
-                mut self: Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> Poll<Self::Output> {
+            fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
                 loop {
                     let mut inner = self.inner.protected.write().unwrap();
-                    let res = match &mut inner.kind {
-                        InodeSocketKind::Icmp(socket) => socket.try_send_to(self.data, self.addr),
-                        InodeSocketKind::TcpStream { socket, .. } => socket.try_send(self.data),
-                        InodeSocketKind::UdpSocket { socket, .. } => {
-                            socket.try_send_to(self.data, self.addr)
+                    let res = {
+                        match &mut inner.kind {
+                            InodeSocketKind::Icmp(socket) => {
+                                socket.try_send_to(self.data, self.addr)
+                            }
+                            InodeSocketKind::TcpStream { socket, .. } => socket.try_send(self.data),
+                            InodeSocketKind::UdpSocket { socket, .. } => {
+                                socket.try_send_to(self.data, self.addr)
+                            }
+                            InodeSocketKind::PreSocket { .. } => {
+                                return Poll::Ready(Err(Errno::Notconn));
+                            }
+                            InodeSocketKind::RemoteSocket { is_dead, .. } => {
+                                return match is_dead {
+                                    true => Poll::Ready(Err(Errno::Connreset)),
+                                    false => Poll::Ready(Ok(self.data.len())),
+                                };
+                            }
+                            _ => return Poll::Ready(Err(Errno::Notsup)),
                         }
-                        InodeSocketKind::PreSocket { .. } => {
-                            return Poll::Ready(Err(Errno::Notconn));
-                        }
-                        InodeSocketKind::RemoteSocket { is_dead, .. } => {
-                            return match is_dead {
-                                true => Poll::Ready(Err(Errno::Connreset)),
-                                false => Poll::Ready(Ok(self.data.len())),
-                            };
-                        }
-                        _ => return Poll::Ready(Err(Errno::Notsup)),
                     };
                     return match res {
                         Ok(amt) => Poll::Ready(Ok(amt)),
                         Err(NetworkError::WouldBlock) if self.nonblocking => {
                             Poll::Ready(Err(Errno::Again))
                         }
-                        Err(NetworkError::WouldBlock) if !self.handler_registered => {
-                            inner
-                                .set_handler(cx.waker().into())
-                                .map_err(net_error_into_wasi_err)?;
-                            self.handler_registered = true;
+                        Err(NetworkError::WouldBlock) => {
+                            match inner.poll_write_ready(cx) {
+                                Poll::Ready(Ok(_)) => {}
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(crate::utils::map_io_err(err)));
+                                }
+                                Poll::Pending => return Poll::Pending,
+                            }
                             drop(inner);
                             continue;
                         }
-                        Err(NetworkError::WouldBlock) => Poll::Pending,
                         Err(err) => Poll::Ready(Err(net_error_into_wasi_err(err))),
                     };
                 }
@@ -1273,7 +1309,6 @@ impl InodeSocket {
             data: buf,
             addr,
             nonblocking,
-            handler_registered: false,
         };
         if let Some(timeout) = timeout {
             tokio::select! {
@@ -1298,15 +1333,6 @@ impl InodeSocket {
             data: &'b mut [MaybeUninit<u8>],
             nonblocking: bool,
             peek: bool,
-            handler_registered: bool,
-        }
-        impl Drop for SocketReceiver<'_, '_> {
-            fn drop(&mut self) {
-                if self.handler_registered {
-                    let mut inner = self.inner.protected.write().unwrap();
-                    inner.remove_handler();
-                }
-            }
         }
         impl Future for SocketReceiver<'_, '_> {
             type Output = Result<usize, Errno>;
@@ -1317,51 +1343,54 @@ impl InodeSocket {
                 loop {
                     let peek = self.peek;
                     let mut inner = self.inner.protected.write().unwrap();
-                    let res = match &mut inner.kind {
-                        InodeSocketKind::Raw(socket) => socket.try_recv(self.data, peek),
-                        InodeSocketKind::TcpStream { socket, .. } => {
-                            socket.try_recv(self.data, peek)
-                        }
-                        InodeSocketKind::UdpSocket { socket, peer } => {
-                            if let Some(peer) = peer {
-                                match socket.try_recv_from(self.data, peek) {
-                                    Ok((amt, addr)) if addr == *peer => Ok(amt),
-                                    Ok(_) => Err(NetworkError::WouldBlock),
-                                    Err(err) => Err(err),
-                                }
-                            } else {
-                                match socket.try_recv_from(self.data, peek) {
-                                    Ok((amt, _)) => Ok(amt),
-                                    Err(err) => Err(err),
+                    let res = {
+                        match &mut inner.kind {
+                            InodeSocketKind::Raw(socket) => socket.try_recv(self.data, peek),
+                            InodeSocketKind::TcpStream { socket, .. } => {
+                                socket.try_recv(self.data, peek)
+                            }
+                            InodeSocketKind::UdpSocket { socket, peer } => {
+                                if let Some(peer) = peer {
+                                    match socket.try_recv_from(self.data, peek) {
+                                        Ok((amt, addr)) if addr == *peer => Ok(amt),
+                                        Ok(_) => Err(NetworkError::WouldBlock),
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    match socket.try_recv_from(self.data, peek) {
+                                        Ok((amt, _)) => Ok(amt),
+                                        Err(err) => Err(err),
+                                    }
                                 }
                             }
+                            InodeSocketKind::RemoteSocket { is_dead, .. } => {
+                                return match is_dead {
+                                    true => Poll::Ready(Ok(0)),
+                                    false => Poll::Pending,
+                                };
+                            }
+                            InodeSocketKind::PreSocket { .. } => {
+                                return Poll::Ready(Err(Errno::Notconn));
+                            }
+                            _ => return Poll::Ready(Err(Errno::Notsup)),
                         }
-                        InodeSocketKind::RemoteSocket { is_dead, .. } => {
-                            return match is_dead {
-                                true => Poll::Ready(Ok(0)),
-                                false => Poll::Pending,
-                            };
-                        }
-                        InodeSocketKind::PreSocket { .. } => {
-                            return Poll::Ready(Err(Errno::Notconn));
-                        }
-                        _ => return Poll::Ready(Err(Errno::Notsup)),
                     };
                     return match res {
                         Ok(amt) => Poll::Ready(Ok(amt)),
                         Err(NetworkError::WouldBlock) if self.nonblocking => {
                             Poll::Ready(Err(Errno::Again))
                         }
-                        Err(NetworkError::WouldBlock) if !self.handler_registered => {
-                            inner
-                                .set_handler(cx.waker().into())
-                                .map_err(net_error_into_wasi_err)?;
-                            self.handler_registered = true;
+                        Err(NetworkError::WouldBlock) => {
+                            match inner.poll_read_ready_direct(cx) {
+                                Poll::Ready(Ok(_)) => {}
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(crate::utils::map_io_err(err)));
+                                }
+                                Poll::Pending => return Poll::Pending,
+                            }
                             drop(inner);
                             continue;
                         }
-
-                        Err(NetworkError::WouldBlock) => Poll::Pending,
                         Err(err) => Poll::Ready(Err(net_error_into_wasi_err(err))),
                     };
                 }
@@ -1373,7 +1402,6 @@ impl InodeSocket {
             data: buf,
             nonblocking,
             peek,
-            handler_registered: false,
         };
         if let Some(timeout) = timeout {
             tokio::select! {
@@ -1398,15 +1426,6 @@ impl InodeSocket {
             data: &'b mut [MaybeUninit<u8>],
             nonblocking: bool,
             peek: bool,
-            handler_registered: bool,
-        }
-        impl Drop for SocketReceiver<'_, '_> {
-            fn drop(&mut self) {
-                if self.handler_registered {
-                    let mut inner = self.inner.protected.write().unwrap();
-                    inner.remove_handler();
-                }
-            }
         }
         impl Future for SocketReceiver<'_, '_> {
             type Output = Result<(usize, SocketAddr), Errno>;
@@ -1415,8 +1434,8 @@ impl InodeSocket {
                 cx: &mut std::task::Context<'_>,
             ) -> Poll<Self::Output> {
                 let peek = self.peek;
-                let mut inner = self.inner.protected.write().unwrap();
                 loop {
+                    let mut inner = self.inner.protected.write().unwrap();
                     let res = match &mut inner.kind {
                         InodeSocketKind::Icmp(socket) => socket.try_recv_from(self.data, peek),
                         InodeSocketKind::UdpSocket { socket, .. } => {
@@ -1440,14 +1459,17 @@ impl InodeSocket {
                         Err(NetworkError::WouldBlock) if self.nonblocking => {
                             Poll::Ready(Err(Errno::Again))
                         }
-                        Err(NetworkError::WouldBlock) if !self.handler_registered => {
-                            inner
-                                .set_handler(cx.waker().into())
-                                .map_err(net_error_into_wasi_err)?;
-                            self.handler_registered = true;
+                        Err(NetworkError::WouldBlock) => {
+                            match inner.poll_read_ready(cx) {
+                                Poll::Ready(Ok(_)) => {}
+                                Poll::Ready(Err(err)) => {
+                                    return Poll::Ready(Err(crate::utils::map_io_err(err)));
+                                }
+                                Poll::Pending => return Poll::Pending,
+                            }
+                            drop(inner);
                             continue;
                         }
-                        Err(NetworkError::WouldBlock) => Poll::Pending,
                         Err(err) => Poll::Ready(Err(net_error_into_wasi_err(err))),
                     };
                 }
@@ -1459,7 +1481,6 @@ impl InodeSocket {
             data: buf,
             nonblocking,
             peek,
-            handler_registered: false,
         };
         if let Some(timeout) = timeout {
             tokio::select! {
@@ -1501,22 +1522,6 @@ impl InodeSocket {
 }
 
 impl InodeSocketProtected {
-    pub fn remove_handler(&mut self) {
-        match &mut self.kind {
-            InodeSocketKind::TcpListener { socket, .. } => socket.remove_handler(),
-            InodeSocketKind::TcpStream { socket, .. } => socket.remove_handler(),
-            InodeSocketKind::UdpSocket { socket, .. } => socket.remove_handler(),
-            InodeSocketKind::Raw(socket) => socket.remove_handler(),
-            InodeSocketKind::Icmp(socket) => socket.remove_handler(),
-            InodeSocketKind::PreSocket { props, .. } => {
-                props.handler.take();
-            }
-            InodeSocketKind::RemoteSocket { props, .. } => {
-                props.handler.take();
-            }
-        }
-    }
-
     pub fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         match &mut self.kind {
             InodeSocketKind::TcpListener { socket, .. } => socket.poll_read_ready(cx),
@@ -1529,6 +1534,14 @@ impl InodeSocketProtected {
                 true => Poll::Ready(Ok(0)),
                 false => Poll::Pending,
             },
+        }
+        .map_err(net_error_into_io_err)
+    }
+
+    pub fn poll_read_ready_direct(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        match &mut self.kind {
+            InodeSocketKind::TcpStream { socket, .. } => socket.poll_read_ready_direct(cx),
+            _ => return self.poll_read_ready(cx),
         }
         .map_err(net_error_into_io_err)
     }
@@ -1591,7 +1604,7 @@ pub(crate) fn all_socket_rights() -> Rights {
 
 #[cfg(test)]
 mod tests {
-    use super::{InodeSocket, InodeSocketKind, WasiSocketStatus};
+    use super::{InodeSocket, InodeSocketKind, TimeType, WasiSocketStatus};
     use std::{
         mem::MaybeUninit,
         net::{Ipv4Addr, Shutdown, SocketAddr},
@@ -1606,12 +1619,13 @@ mod tests {
     use virtual_mio::InterestHandler;
     use virtual_net::{
         NetworkError, Result as NetResult, SocketStatus, VirtualConnectedSocket, VirtualIoSource,
-        VirtualSocket, VirtualTcpSocket,
+        VirtualSocket, VirtualTcpListener, VirtualTcpSocket,
     };
 
     #[derive(Debug)]
     struct MockTcpSocket {
         read_calls: Arc<AtomicUsize>,
+        direct_read_calls: Arc<AtomicUsize>,
         write_calls: Arc<AtomicUsize>,
         status: Arc<AtomicUsize>,
     }
@@ -1632,6 +1646,11 @@ mod tests {
         fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<NetResult<usize>> {
             self.read_calls.fetch_add(1, Ordering::Relaxed);
             Poll::Ready(Ok(3))
+        }
+
+        fn poll_read_ready_direct(&mut self, _cx: &mut Context<'_>) -> Poll<NetResult<usize>> {
+            self.direct_read_calls.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(11))
         }
 
         fn poll_write_ready(&mut self, _cx: &mut Context<'_>) -> Poll<NetResult<usize>> {
@@ -1746,6 +1765,46 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct MockTcpListener;
+
+    impl VirtualIoSource for MockTcpListener {
+        fn remove_handler(&mut self) {}
+
+        fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<NetResult<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_write_ready(&mut self, _cx: &mut Context<'_>) -> Poll<NetResult<usize>> {
+            Poll::Ready(Ok(0))
+        }
+    }
+
+    impl VirtualTcpListener for MockTcpListener {
+        fn try_accept(&mut self) -> NetResult<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
+            Err(NetworkError::WouldBlock)
+        }
+
+        fn set_handler(
+            &mut self,
+            _handler: Box<dyn InterestHandler + Send + Sync>,
+        ) -> NetResult<()> {
+            Ok(())
+        }
+
+        fn addr_local(&self) -> NetResult<SocketAddr> {
+            Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        }
+
+        fn set_ttl(&mut self, _ttl: u8) -> NetResult<()> {
+            Ok(())
+        }
+
+        fn ttl(&self) -> NetResult<u8> {
+            Ok(64)
+        }
+    }
+
     #[test]
     fn inode_socket_poll_write_ready_uses_write_path() {
         let read_calls = Arc::new(AtomicUsize::new(0));
@@ -1754,6 +1813,7 @@ mod tests {
         let mut inode = InodeSocket::new(InodeSocketKind::TcpStream {
             socket: Box::new(MockTcpSocket {
                 read_calls: read_calls.clone(),
+                direct_read_calls: Arc::new(AtomicUsize::new(0)),
                 write_calls: write_calls.clone(),
                 status,
             }),
@@ -1771,11 +1831,38 @@ mod tests {
     }
 
     #[test]
+    fn inode_socket_poll_read_ready_direct_uses_tcp_direct_path() {
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let direct_read_calls = Arc::new(AtomicUsize::new(0));
+        let mut inner = super::InodeSocketProtected {
+            kind: InodeSocketKind::TcpStream {
+                socket: Box::new(MockTcpSocket {
+                    read_calls: read_calls.clone(),
+                    direct_read_calls: direct_read_calls.clone(),
+                    write_calls: Arc::new(AtomicUsize::new(0)),
+                    status: Arc::new(AtomicUsize::new(MOCK_STATUS_OPENED)),
+                }),
+                write_timeout: None,
+                read_timeout: None,
+            },
+        };
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let ready = inner.poll_read_ready_direct(&mut cx);
+
+        assert!(matches!(ready, Poll::Ready(Ok(11))));
+        assert_eq!(read_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(direct_read_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn inode_socket_status_tracks_tcp_socket_status() {
         let status = Arc::new(AtomicUsize::new(MOCK_STATUS_OPENING));
         let inode = InodeSocket::new(InodeSocketKind::TcpStream {
             socket: Box::new(MockTcpSocket {
                 read_calls: Arc::new(AtomicUsize::new(0)),
+                direct_read_calls: Arc::new(AtomicUsize::new(0)),
                 write_calls: Arc::new(AtomicUsize::new(0)),
                 status: status.clone(),
             }),
@@ -1786,5 +1873,15 @@ mod tests {
         assert!(matches!(inode.status().unwrap(), WasiSocketStatus::Opening));
         status.store(MOCK_STATUS_OPENED, Ordering::Relaxed);
         assert!(matches!(inode.status().unwrap(), WasiSocketStatus::Opened));
+    }
+
+    #[test]
+    fn tcp_listener_accept_timeout_defaults_to_unset() {
+        let inode = InodeSocket::new(InodeSocketKind::TcpListener {
+            socket: Box::new(MockTcpListener),
+            accept_timeout: None,
+        });
+
+        assert_eq!(inode.opt_time(TimeType::AcceptTimeout).unwrap(), None);
     }
 }

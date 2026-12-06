@@ -266,22 +266,21 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
-        Arc, Barrier, Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError,
+        Arc, Barrier, Condvar, Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use bus::Bus;
 use derive_more::Debug;
 use shared_buffer::OwnedBuffer;
 use tracing::trace;
 use virtual_fs::{AsyncReadExt, FileSystem, FsError};
 use virtual_mio::block_on;
 use wasmer::{
-    AsStoreMut, AsStoreRef, Engine, ExportError, Exportable, Extern, ExternType, Function,
-    FunctionEnv, FunctionEnvMut, FunctionType, Global, GlobalType, ImportType, Imports, Instance,
-    InstantiationError, Memory, MemoryError, Module, RuntimeError, StoreMut, Table, Tag, Type,
-    Value, WASM_PAGE_SIZE, WasmTypeList,
+    AsStoreMut, Engine, ExportError, Extern, ExternType, Function, FunctionEnv, FunctionEnvMut,
+    FunctionType, Global, GlobalType, ImportType, Imports, Instance, InstantiationError, Memory,
+    MemoryError, Module, RuntimeError, StoreMut, Table, Tag, Type, Value, WASM_PAGE_SIZE,
+    WasmTypeList,
 };
 use wasmer_wasix_types::wasix::WasiMemoryLayout;
 
@@ -291,7 +290,15 @@ use crate::{
     runtime::module_cache::HashedModuleData,
 };
 
-use super::{WasiModuleInstanceHandles, WasiState};
+use super::{PreinitializedMemoryImageMode, WasiModuleInstanceHandles, WasiState};
+
+/// Linear witness that ordinary WebAssembly start returned normally for the
+/// newly instantiated main module. The private field can be constructed only
+/// in this linker module, and the non-`Copy` value is consumed by image
+/// application at the immediately following boundary.
+pub(crate) struct OrdinaryModuleStartCompleted {
+    _private: (),
+}
 
 // Module handle 1 is always the main module. Side modules get handles starting from the next one after the main module.
 pub static MAIN_MODULE_HANDLE: ModuleHandle = ModuleHandle(1);
@@ -323,6 +330,224 @@ impl Display for ModuleHandle {
 
 const DEFAULT_RUNTIME_PATH: [&str; 3] = ["/lib", "/usr/lib", "/usr/local/lib"];
 
+/// Exports retained eagerly by WASIX's dynamic linker.
+///
+/// These are the exact fixed entry points consumed while constructing runtime
+/// handles or running module initialization. Every dynamic symbol remains
+/// available through store-aware lookup against the module's complete export
+/// metadata; it is intentionally not copied into the per-instance export map
+/// until the linker actually asks for it.
+const DYNAMIC_INSTANCE_INITIAL_EXPORTS: &[&str] = &[
+    "__indirect_function_table",
+    "__stack_pointer",
+    "__data_end",
+    "__stack_low",
+    "__stack_high",
+    "__tls_base",
+    "_start",
+    "_initialize",
+    "wasi_thread_start",
+    "__wasm_signal",
+    "asyncify_start_unwind",
+    "asyncify_stop_unwind",
+    "asyncify_start_rewind",
+    "asyncify_stop_rewind",
+    "asyncify_get_state",
+    "__wasm_apply_data_relocs",
+    "__wasm_apply_tls_relocs",
+    "__wasm_call_ctors",
+    "__wasix_init_tls",
+];
+
+/// A dependency-free, single-slot broadcast channel for linker rendezvous.
+///
+/// Dynamic-link operations cannot overlap: the linker write lock serializes the
+/// producer and the two barriers serialize every participating instance group.
+/// A general-purpose ring-buffer bus is therefore unnecessary here. In
+/// particular, `bus::Bus` creates a permanent helper thread for each channel,
+/// even though these channels are almost always idle.
+///
+/// The slot remains occupied until every receiver that existed at broadcast
+/// time has either received the value or disconnected. Receivers added while a
+/// value is pending only observe future broadcasts. All state transitions and
+/// condition-variable waits use the same mutex, so broadcasts and sender
+/// closure cannot be lost between checking the state and going to sleep.
+struct SingleSlotBroadcast<T> {
+    inner: Arc<SingleSlotBroadcastInner<T>>,
+}
+
+struct SingleSlotReceiver<T> {
+    inner: Arc<SingleSlotBroadcastInner<T>>,
+    reader_id: u64,
+}
+
+struct SingleSlotBroadcastInner<T> {
+    state: Mutex<SingleSlotBroadcastState<T>>,
+    changed: Condvar,
+}
+
+struct SingleSlotBroadcastState<T> {
+    slot: Option<T>,
+    readers: HashMap<u64, bool>,
+    pending_readers: usize,
+    next_reader_id: u64,
+    closed: bool,
+    #[cfg(test)]
+    waiting_readers: usize,
+}
+
+impl<T> SingleSlotBroadcastInner<T> {
+    fn lock(&self) -> MutexGuard<'_, SingleSlotBroadcastState<T>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<T> SingleSlotBroadcast<T> {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(SingleSlotBroadcastInner {
+                state: Mutex::new(SingleSlotBroadcastState {
+                    slot: None,
+                    readers: HashMap::new(),
+                    pending_readers: 0,
+                    next_reader_id: 0,
+                    closed: false,
+                    #[cfg(test)]
+                    waiting_readers: 0,
+                }),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    fn add_rx(&mut self) -> SingleSlotReceiver<T> {
+        let mut state = self.inner.lock();
+        let reader_id = state.next_reader_id;
+        state.next_reader_id = state
+            .next_reader_id
+            .checked_add(1)
+            .expect("single-slot broadcast reader ID space exhausted");
+        assert!(
+            state.readers.insert(reader_id, false).is_none(),
+            "single-slot broadcast reader ID reused"
+        );
+        drop(state);
+
+        SingleSlotReceiver {
+            inner: Arc::clone(&self.inner),
+            reader_id,
+        }
+    }
+
+    fn rx_count(&self) -> usize {
+        self.inner.lock().readers.len()
+    }
+
+    /// Broadcast without blocking. On failure, no receiver observes `value`.
+    fn try_broadcast(&mut self, value: T) -> Result<(), T> {
+        let mut state = self.inner.lock();
+        debug_assert!(!state.closed, "live sender marked closed");
+
+        if state.slot.is_some() {
+            return Err(value);
+        }
+
+        if state.readers.is_empty() {
+            return Ok(());
+        }
+
+        state.pending_readers = state.readers.len();
+        for pending in state.readers.values_mut() {
+            *pending = true;
+        }
+        state.slot = Some(value);
+        drop(state);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+}
+
+impl<T> Drop for SingleSlotBroadcast<T> {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        state.closed = true;
+        drop(state);
+        self.inner.changed.notify_all();
+    }
+}
+
+impl<T: Clone> SingleSlotReceiver<T> {
+    fn recv(&mut self) -> Result<T, std::sync::mpsc::RecvError> {
+        let mut state = self.inner.lock();
+
+        loop {
+            let Some(is_pending) = state.readers.get(&self.reader_id).copied() else {
+                return Err(std::sync::mpsc::RecvError);
+            };
+
+            if is_pending {
+                if state.pending_readers == 1 {
+                    state.readers.insert(self.reader_id, false);
+                    state.pending_readers = 0;
+                    return Ok(state
+                        .slot
+                        .take()
+                        .expect("pending broadcast has no stored value"));
+                }
+
+                let value = state
+                    .slot
+                    .as_ref()
+                    .expect("pending broadcast has no stored value")
+                    .clone();
+                state.readers.insert(self.reader_id, false);
+                state.pending_readers -= 1;
+                return Ok(value);
+            }
+
+            // Values already in the slot at sender shutdown remain readable by
+            // their original receivers. Only report disconnect after this
+            // receiver has drained everything it was entitled to receive.
+            if state.closed {
+                return Err(std::sync::mpsc::RecvError);
+            }
+
+            #[cfg(test)]
+            {
+                state.waiting_readers += 1;
+            }
+            state = self
+                .inner
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(test)]
+            {
+                state.waiting_readers -= 1;
+            }
+        }
+    }
+}
+
+impl<T> Drop for SingleSlotReceiver<T> {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        let Some(was_pending) = state.readers.remove(&self.reader_id) else {
+            return;
+        };
+
+        if was_pending {
+            state.pending_readers -= 1;
+            if state.pending_readers == 0 {
+                state.slot = None;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct AllocatedPage {
     // The base_ptr is mutable, and will move forward as memory is allocated from the page.
     base_ptr: u32,
@@ -336,6 +561,7 @@ struct AllocatedPage {
 // out, since each module may request a specific amount of memory to be allocated
 // for it before starting it up.
 // TODO: Only supports Memory32, should implement proper Memory64 support
+#[derive(Clone)]
 struct MemoryAllocator {
     allocated_pages: Vec<AllocatedPage>,
 }
@@ -524,6 +750,12 @@ pub enum LinkError {
 
     #[error("Bad __tls_base export, expected a global of type I32 or I64")]
     BadTlsBaseExport,
+
+    #[error("Preinitialized memory image rejected: {0}")]
+    PreinitializedMemoryImage(String),
+
+    #[error("Shared-memory exec reservation rejected: {0}")]
+    SharedMemoryExecReservation(String),
 
     #[error(
         "TLS symbol {0} cannot be resolved from module {1} because it does not export its __tls_base"
@@ -737,7 +969,7 @@ pub enum SymbolResolutionKey {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SymbolResolutionResult {
     // The symbol was resolved to a global address. We don't resolve again because
     // the value of globals and the memory_base for each module and all of its instances
@@ -788,6 +1020,7 @@ enum DlOperation {
     },
 }
 
+#[derive(Clone)]
 struct DlModule {
     module: Module,
     dylink_info: DylinkInfo,
@@ -816,10 +1049,10 @@ struct InstanceGroupState {
 
     // Once the dl_operation_pending flag is set, a barrier is created and broadcast
     // by the instigating group, which others must use to rendezvous with it.
-    recv_pending_operation_barrier: bus::BusReader<Arc<Barrier>>,
+    recv_pending_operation_barrier: SingleSlotReceiver<Arc<Barrier>>,
     // The corresponding sender is stored in the shared linker state, and is used
     // by the instigating instance group  to broadcast the results.
-    recv_pending_operation: bus::BusReader<DlOperation>,
+    recv_pending_operation: SingleSlotReceiver<DlOperation>,
 }
 
 // There is only one LinkerState for all instance groups
@@ -854,8 +1087,8 @@ struct LinkerState {
 
     symbol_resolution_records: HashMap<SymbolResolutionKey, SymbolResolutionResult>,
 
-    send_pending_operation_barrier: bus::Bus<Arc<Barrier>>,
-    send_pending_operation: bus::Bus<DlOperation>,
+    send_pending_operation_barrier: SingleSlotBroadcast<Arc<Barrier>>,
+    send_pending_operation: SingleSlotBroadcast<DlOperation>,
 }
 
 /// The linker is responsible for loading and linking dynamic modules at runtime,
@@ -964,12 +1197,15 @@ impl Linker {
         func_env: &mut WasiFunctionEnv,
         stack_size: u64,
         ld_library_path: &[&Path],
+        preinitialized_memory_image: Option<PreinitializedMemoryImageMode>,
+        fresh_zeroed_memory: bool,
     ) -> Result<(Self, LinkedMainModule), LinkError> {
-        let dylink_section = parse_dylink0_section(main_module)?;
+        let dylink_section = { parse_dylink0_section(main_module) }?;
 
         trace!(?dylink_section, "Loading main module");
 
-        let mut imports = import_object_for_all_wasi_versions(main_module, store, &func_env.env);
+        let mut imports =
+            { import_object_for_all_wasi_versions(main_module, store, &func_env.env) };
 
         let function_table_type = main_module
             .imports()
@@ -993,8 +1229,9 @@ impl Linker {
             minimum_size = ?function_table_type.minimum,
             "Creating indirect function table"
         );
-        let indirect_function_table = Table::new(store, function_table_type, Value::FuncRef(None))
-            .map_err(LinkError::TableAllocationError)?;
+        let indirect_function_table =
+            { Table::new(store, function_table_type, Value::FuncRef(None)) }
+                .map_err(LinkError::TableAllocationError)?;
 
         let expected_table_length =
             dylink_section.mem_info.table_size + MAIN_MODULE_TABLE_BASE as u32;
@@ -1003,8 +1240,7 @@ impl Linker {
             let current_size = indirect_function_table.size(store);
             let delta = expected_table_length - current_size;
             trace!(?current_size, ?delta, "Growing indirect function table");
-            indirect_function_table
-                .grow(store, delta, Value::FuncRef(None))
+            { indirect_function_table.grow(store, delta, Value::FuncRef(None)) }
                 .map_err(LinkError::TableAllocationError)?;
         }
 
@@ -1050,15 +1286,60 @@ impl Linker {
 
         let stack_high = stack_low + stack_size;
 
-        // Allocate memory for the stack. This does not need to go through the memory allocator
-        // because it's always placed directly after the main module's data
-        memory.grow_at_least(store, stack_high)?;
+        let exec_reservations = func_env.data(store).state.shared_memory_exec_reservations();
+        let mut exec_reservation_end = None;
+        for reservation in &exec_reservations {
+            let end = reservation
+                .start
+                .checked_add(reservation.len)
+                .ok_or_else(|| {
+                    LinkError::SharedMemoryExecReservation(
+                        "reservation range overflowed the guest address space".to_string(),
+                    )
+                })?;
+            if reservation.len == 0 || reservation.start < stack_high {
+                return Err(LinkError::SharedMemoryExecReservation(format!(
+                    "reservation [{:#x}, {end:#x}) overlaps main data/stack ending at {stack_high:#x}",
+                    reservation.start
+                )));
+            }
+            exec_reservation_end = Some(exec_reservation_end.map_or(end, |old: u64| old.max(end)));
+        }
+        let initial_memory_end = exec_reservation_end.map_or(stack_high, |end| end.max(stack_high));
+
+        // Growing before Instance::new is the actual address reservation.
+        // Patched allocators claim only exact positive-sbrk return intervals,
+        // so this runtime-owned growth can never become malloc-owned space even
+        // when module start code allocates before PostgreSQL reattaches files.
+        // Growth reserves virtual address space; it does not fault every
+        // intervening page into RSS.
+        {
+            reserve_exec_memory_window(
+                &memory,
+                store,
+                initial_memory_end,
+                !exec_reservations.is_empty(),
+            )
+        }?;
+        if !exec_reservations.is_empty() {
+            func_env
+                .data(store)
+                .state
+                .mark_shared_memory_exec_reservations_installed()
+                .map_err(|errno| {
+                    LinkError::SharedMemoryExecReservation(format!(
+                        "could not install reserved address window after memory growth: {errno}"
+                    ))
+                })?;
+        }
 
         trace!(
             memory_pages = ?memory.grow(store, 0).unwrap(),
             memory_base,
             stack_low,
             stack_high,
+            exec_reservation_end,
+            initial_memory_end,
             "Memory layout"
         );
 
@@ -1069,14 +1350,15 @@ impl Linker {
                 "__stack_pointer".to_string(),
             ))?;
 
-        let stack_pointer = define_integer_global_import(store, &stack_pointer_import, stack_high)?;
+        let stack_pointer =
+            { define_integer_global_import(store, &stack_pointer_import, stack_high) }?;
 
         let c_longjmp = Tag::new(store, vec![Type::I32]);
         let cpp_exception = Tag::new(store, vec![Type::I32]);
 
-        let mut barrier_tx = Bus::new(1);
+        let mut barrier_tx = SingleSlotBroadcast::new();
         let barrier_rx = barrier_tx.add_rx();
-        let mut operation_tx = Bus::new(1);
+        let mut operation_tx = SingleSlotBroadcast::new();
         let operation_rx = operation_tx.add_rx();
 
         let mut instance_group = InstanceGroupState {
@@ -1085,7 +1367,7 @@ impl Linker {
             // `__tls_base` global export from the instance after instantiation.
             main_instance_tls_base: None,
             side_instances: HashMap::new(),
-            stack_pointer,
+            stack_pointer: stack_pointer.clone(),
             memory: memory.clone(),
             indirect_function_table: indirect_function_table.clone(),
             c_longjmp,
@@ -1122,35 +1404,71 @@ impl Linker {
         ];
 
         trace!("Resolving main module's symbols");
-        linker_state.resolve_symbols(
-            &instance_group,
-            store,
-            main_module,
-            MAIN_MODULE_HANDLE,
-            &mut link_state,
-            &well_known_imports,
-        )?;
+        {
+            linker_state.resolve_symbols(
+                &instance_group,
+                store,
+                main_module,
+                MAIN_MODULE_HANDLE,
+                &mut link_state,
+                &well_known_imports,
+            )
+        }?;
 
         trace!("Populating main module's imports object");
-        instance_group.populate_imports_from_link_state(
-            MAIN_MODULE_HANDLE,
-            &mut linker_state,
-            &mut link_state,
-            store,
-            main_module,
-            &mut imports,
-            &func_env.env,
-            &well_known_imports,
-        )?;
+        {
+            instance_group.populate_imports_from_link_state(
+                MAIN_MODULE_HANDLE,
+                &mut linker_state,
+                &mut link_state,
+                store,
+                main_module,
+                &mut imports,
+                &func_env.env,
+                &well_known_imports,
+            )
+        }?;
 
         // TODO: figure out which way is faster (stubs in main or stubs in sides),
         // use that ordering. My *guess* is that, since main exports all the libc
         // functions and those are called frequently by basically any code, then giving
         // stubs to main will be faster, but we need numbers before we decide this.
-        let main_instance = Instance::new(store, main_module, &imports)?;
+        let main_instance = {
+            Instance::new_with_export_names(
+                store,
+                main_module,
+                &imports,
+                DYNAMIC_INSTANCE_INITIAL_EXPORTS,
+            )
+        }?;
+        let ordinary_start_completed = OrdinaryModuleStartCompleted { _private: () };
+        if let Some(image) = preinitialized_memory_image {
+            match image {
+                PreinitializedMemoryImageMode::Apply(image) => image.apply(
+                    ordinary_start_completed,
+                    main_module,
+                    &memory,
+                    store,
+                    memory_type,
+                    &linker_state.main_module_dylink_info,
+                    memory_base,
+                    stack_low,
+                    fresh_zeroed_memory,
+                ),
+                PreinitializedMemoryImageMode::Capture(capture) => capture.capture(
+                    main_module,
+                    &memory,
+                    store,
+                    memory_type,
+                    &linker_state.main_module_dylink_info,
+                    memory_base,
+                    stack_low,
+                ),
+            }?;
+        }
         instance_group.main_instance = Some(main_instance.clone());
 
-        let tls_base = get_tls_base_export(&main_instance, store)?;
+        let tls_base = { get_tls_base_export(&main_instance, store) }?;
         instance_group.main_instance_tls_base = tls_base;
 
         let runtime_path = linker_state.main_module_dylink_info.runtime_path.clone();
@@ -1160,23 +1478,25 @@ impl Linker {
             // guard.resolve_imports.
             trace!(name = needed, "Loading module needed by main");
             let wasi_env = func_env.data(store);
-            linker_state.load_module_tree(
-                DlModuleSpec::FileSystem {
-                    module_spec: Path::new(needed.as_str()),
-                    ld_library_path,
-                },
-                &mut link_state,
-                &wasi_env.runtime,
-                &wasi_env.state,
-                runtime_path.as_ref(),
-                // HACK: The main module doesn't have to exist in the virtual FS at all; e.g.
-                // if one runs `wasmer ../module.wasm --volume .`, we won't have access to the
-                // main module's folder within the virtual FS. This is why we're picking PWD
-                // as the $ORIGIN of the main module, which should at least be slightly
-                // sensible. The `main.wasm` file name will be stripped and only the `./`
-                // will be taken into account by `locate_module`.
-                Some(Path::new("./main.wasm")),
-            )?;
+            {
+                linker_state.load_module_tree(
+                    DlModuleSpec::FileSystem {
+                        module_spec: Path::new(needed.as_str()),
+                        ld_library_path,
+                    },
+                    &mut link_state,
+                    &wasi_env.runtime,
+                    &wasi_env.state,
+                    runtime_path.as_ref(),
+                    // HACK: The main module doesn't have to exist in the virtual FS at all; e.g.
+                    // if one runs `wasmer ../module.wasm --volume .`, we won't have access to the
+                    // main module's folder within the virtual FS. This is why we're picking PWD
+                    // as the $ORIGIN of the main module, which should at least be slightly
+                    // sensible. The `main.wasm` file name will be stripped and only the `./`
+                    // will be taken into account by `locate_module`.
+                    Some(Path::new("./main.wasm")),
+                )
+            }?;
         }
 
         for module_handle in link_state
@@ -1186,13 +1506,15 @@ impl Linker {
             .collect::<Vec<_>>()
         {
             trace!(?module_handle, "Instantiating module");
-            instance_group.instantiate_side_module_from_link_state(
-                &mut linker_state,
-                store,
-                &func_env.env,
-                &mut link_state,
-                module_handle,
-            )?;
+            {
+                instance_group.instantiate_side_module_from_link_state(
+                    &mut linker_state,
+                    store,
+                    &func_env.env,
+                    &mut link_state,
+                    module_handle,
+                )
+            }?;
         }
 
         let linker = Self {
@@ -1208,25 +1530,28 @@ impl Linker {
             guard_size: 0,
             tls_base,
         };
+        let mut main_module_instance_handles = WasiModuleInstanceHandles::new(
+            memory.clone(),
+            store,
+            main_instance.clone(),
+            Some(indirect_function_table.clone()),
+        );
+        main_module_instance_handles.stack_pointer = Some(stack_pointer);
         let module_handles = WasiModuleTreeHandles::Dynamic {
             linker: linker.clone(),
-            main_module_instance_handles: WasiModuleInstanceHandles::new(
-                memory.clone(),
-                store,
-                main_instance.clone(),
-                Some(indirect_function_table.clone()),
-            ),
+            main_module_instance_handles,
         };
 
-        func_env
-            .initialize_handles_and_layout(
+        {
+            func_env.initialize_handles_and_layout(
                 store,
                 main_instance.clone(),
                 module_handles,
                 Some(stack_layout),
                 true,
             )
-            .map_err(LinkError::MainModuleHandleInitFailed)?;
+        }
+        .map_err(LinkError::MainModuleHandleInitFailed)?;
 
         {
             trace!(?link_state, "Finalizing linking of main module");
@@ -1235,23 +1560,33 @@ impl Linker {
             let mut linker_state = linker.linker_state.write().unwrap();
 
             let group_state = group_guard.as_mut().unwrap();
-            group_state.finalize_pending_globals(
-                &mut linker_state,
-                store,
-                &link_state.unresolved_globals,
-            )?;
+            {
+                group_state.finalize_pending_globals(
+                    &mut linker_state,
+                    store,
+                    &link_state.unresolved_globals,
+                )
+            }?;
 
             // The main module isn't added to the link state's list of new modules, so we need to
             // call its initialization functions separately
             trace!("Calling data relocator function for main module");
-            call_initialization_function::<()>(&main_instance, store, "__wasm_apply_data_relocs")?;
-            call_initialization_function::<()>(&main_instance, store, "__wasm_apply_tls_relocs")?;
+            {
+                call_initialization_function::<()>(
+                    &main_instance,
+                    store,
+                    "__wasm_apply_data_relocs",
+                )
+            }?;
+            {
+                call_initialization_function::<()>(&main_instance, store, "__wasm_apply_tls_relocs")
+            }?;
 
-            linker.initialize_new_modules(group_guard, store, link_state)?;
+            { linker.initialize_new_modules(group_guard, store, link_state) }?;
         }
 
         trace!("Calling main module's _initialize function");
-        call_initialization_function::<()>(&main_instance, store, "_initialize")?;
+        { call_initialization_function::<()>(&main_instance, store, "_initialize") }?;
 
         trace!("Link complete");
 
@@ -1289,11 +1624,14 @@ impl Linker {
         let parent_store = parent_ctx.as_store_mut();
 
         let main_module = linker_state.main_module.clone();
-        let memory = parent_group_state
-            .memory
-            .share_in_store(&parent_store, store)?;
+        let memory = {
+            parent_group_state
+                .memory
+                .share_in_store(&parent_store, store)
+        }?;
 
-        let mut imports = import_object_for_all_wasi_versions(&main_module, store, &func_env.env);
+        let mut imports =
+            { import_object_for_all_wasi_versions(&main_module, store, &func_env.env) };
 
         let indirect_function_table_type =
             parent_group_state.indirect_function_table.ty(&parent_store);
@@ -1303,7 +1641,7 @@ impl Linker {
         );
 
         let indirect_function_table =
-            Table::new(store, indirect_function_table_type, Value::FuncRef(None))
+            { Table::new(store, indirect_function_table_type, Value::FuncRef(None)) }
                 .map_err(LinkError::TableAllocationError)?;
 
         let expected_table_length = parent_group_state
@@ -1314,8 +1652,7 @@ impl Linker {
             let current_size = indirect_function_table.size(store);
             let delta = expected_table_length - current_size;
             trace!(?current_size, ?delta, "Growing indirect function table");
-            indirect_function_table
-                .grow(store, delta, Value::FuncRef(None))
+            { indirect_function_table.grow(store, delta, Value::FuncRef(None)) }
                 .map_err(LinkError::TableAllocationError)?;
         }
 
@@ -1329,13 +1666,7 @@ impl Linker {
         // FIXME: this needs to become a parameter if we ever decouple the linker from WASIX
         let (stack_low, stack_high, tls_base) = {
             let layout = &func_env.env.as_ref(store).layout;
-            (
-                layout.stack_lower,
-                layout.stack_upper,
-                layout.tls_base.expect(
-                    "tls_base must be set in memory layout of new instance group's main instance",
-                ),
-            )
+            (layout.stack_lower, layout.stack_upper, layout.tls_base)
         };
 
         trace!(stack_low, stack_high, "Memory layout");
@@ -1359,9 +1690,9 @@ impl Linker {
 
         let mut instance_group = InstanceGroupState {
             main_instance: None,
-            main_instance_tls_base: Some(tls_base),
+            main_instance_tls_base: tls_base,
             side_instances: HashMap::new(),
-            stack_pointer,
+            stack_pointer: stack_pointer.clone(),
             memory: memory.clone(),
             indirect_function_table: indirect_function_table.clone(),
             c_longjmp,
@@ -1381,37 +1712,48 @@ impl Linker {
         ];
 
         trace!("Populating imports object for new instance group's main instance");
-        instance_group.populate_imports_from_linker(
-            MAIN_MODULE_HANDLE,
-            &linker_state,
-            store,
-            &main_module,
-            &mut imports,
-            &func_env.env,
-            &well_known_imports,
-            &mut pending_resolutions,
-        )?;
+        {
+            instance_group.populate_imports_from_linker(
+                MAIN_MODULE_HANDLE,
+                &linker_state,
+                store,
+                &main_module,
+                &mut imports,
+                &func_env.env,
+                &well_known_imports,
+                &mut pending_resolutions,
+            )
+        }?;
 
-        let main_instance = Instance::new(store, &main_module, &imports)?;
+        let main_instance = {
+            Instance::new_with_export_names(
+                store,
+                &main_module,
+                &imports,
+                DYNAMIC_INSTANCE_INITIAL_EXPORTS,
+            )
+        }?;
 
         instance_group.main_instance = Some(main_instance.clone());
 
         for side in &linker_state.side_modules {
             trace!(module_handle = ?side.0, "Instantiating existing side module");
-            instance_group.instantiate_side_module_from_linker(
-                &linker_state,
-                store,
-                &func_env.env,
-                *side.0,
-                &mut pending_resolutions,
-            )?;
+            {
+                instance_group.instantiate_side_module_from_linker(
+                    &linker_state,
+                    store,
+                    &func_env.env,
+                    *side.0,
+                    &mut pending_resolutions,
+                )
+            }?;
         }
 
         trace!("Finalizing pending functions");
-        instance_group.finalize_pending_resolutions_from_linker(&pending_resolutions, store)?;
+        { instance_group.finalize_pending_resolutions_from_linker(&pending_resolutions, store) }?;
 
         trace!("Applying externally-requested function table entries");
-        instance_group.apply_requested_symbols_from_linker(store, &linker_state)?;
+        { instance_group.apply_requested_symbols_from_linker(store, &linker_state) }?;
 
         let linker = Self {
             linker_state: self.linker_state.clone(),
@@ -1419,25 +1761,28 @@ impl Linker {
             dl_operation_pending: self.dl_operation_pending.clone(),
         };
 
+        let mut main_module_instance_handles = WasiModuleInstanceHandles::new(
+            memory.clone(),
+            store,
+            main_instance.clone(),
+            Some(indirect_function_table.clone()),
+        );
+        main_module_instance_handles.stack_pointer = Some(stack_pointer);
         let module_handles = WasiModuleTreeHandles::Dynamic {
             linker: linker.clone(),
-            main_module_instance_handles: WasiModuleInstanceHandles::new(
-                memory.clone(),
-                store,
-                main_instance.clone(),
-                Some(indirect_function_table.clone()),
-            ),
+            main_module_instance_handles,
         };
 
-        func_env
-            .initialize_handles_and_layout(
+        {
+            func_env.initialize_handles_and_layout(
                 store,
                 main_instance.clone(),
                 module_handles,
                 None,
                 false,
             )
-            .map_err(LinkError::MainModuleHandleInitFailed)?;
+        }
+        .map_err(LinkError::MainModuleHandleInitFailed)?;
 
         trace!("Instance group spawned successfully");
 
@@ -2056,6 +2401,26 @@ impl Linker {
     }
 }
 
+/// Reserves a fresh exec image's initial address window only after proving
+/// that inherited shared mappings can remain attached for the memory's full
+/// lifetime. The caller still owns rollback authority when this runs.
+fn reserve_exec_memory_window(
+    memory: &Memory,
+    store: &mut impl AsStoreMut,
+    initial_memory_end: u64,
+    has_exec_reservations: bool,
+) -> Result<(), LinkError> {
+    if has_exec_reservations && !memory.supports_persistent_shared_fixed_remap(store) {
+        return Err(LinkError::SharedMemoryExecReservation(
+            "inherited shared mappings require a supported nonmoving static linear memory"
+                .to_string(),
+        ));
+    }
+
+    memory.grow_at_least(store, initial_memory_end)?;
+    Ok(())
+}
+
 impl LinkerState {
     fn allocate_memory(
         &mut self,
@@ -2203,7 +2568,7 @@ impl LinkerState {
         &self,
         group: &InstanceGroupState,
         import: &ImportType,
-        store: &impl AsStoreRef,
+        store: &mut impl AsStoreMut,
     ) -> Result<InProgressSymbolResolution, LinkError> {
         let ExternType::Function(import_func_ty) = import.ty() else {
             return Err(LinkError::ImportMustBeFunction(
@@ -2212,16 +2577,17 @@ impl LinkerState {
             ));
         };
 
-        let export = group.resolve_exported_symbol(import.name());
+        let export = group.resolve_exported_symbol(store, import.name());
 
         match export {
             Some((module_handle, export)) => {
+                let export_ty = export.ty(store);
                 let Extern::Function(export_func) = export else {
                     return Err(LinkError::ImportTypeMismatch(
                         "env".to_string(),
                         import.name().to_string(),
                         ExternType::Function(import_func_ty.clone()),
-                        export.ty(store).clone(),
+                        export_ty,
                     ));
                 };
 
@@ -2230,7 +2596,7 @@ impl LinkerState {
                         "env".to_string(),
                         import.name().to_string(),
                         ExternType::Function(import_func_ty.clone()),
-                        export.ty(store).clone(),
+                        ExternType::Function(export_func.ty(store)),
                     ));
                 }
 
@@ -2255,18 +2621,19 @@ impl LinkerState {
         &self,
         group: &InstanceGroupState,
         import: &ImportType,
-        store: &impl AsStoreRef,
+        store: &mut impl AsStoreMut,
     ) -> Result<InProgressSymbolResolution, LinkError> {
         let global_type = get_integer_global_type_from_import(import)?;
 
-        match group.resolve_exported_symbol(import.name()) {
+        match group.resolve_exported_symbol(store, import.name()) {
             Some((module_handle, export)) => {
-                let ExternType::Global(global_type) = export.ty(store) else {
+                let export_ty = export.ty(store);
+                let ExternType::Global(global_type) = export_ty else {
                     return Err(LinkError::ImportTypeMismatch(
                         "GOT.mem".to_string(),
                         import.name().to_string(),
                         ExternType::Global(global_type),
-                        export.ty(store).clone(),
+                        export.ty(store),
                     ));
                 };
 
@@ -2275,7 +2642,7 @@ impl LinkerState {
                         "GOT.mem".to_string(),
                         import.name().to_string(),
                         ExternType::Global(global_type),
-                        export.ty(store).clone(),
+                        export.ty(store),
                     ));
                 }
 
@@ -2292,12 +2659,12 @@ impl LinkerState {
         &self,
         group: &InstanceGroupState,
         import: &ImportType,
-        store: &impl AsStoreRef,
+        store: &mut impl AsStoreMut,
     ) -> Result<InProgressSymbolResolution, LinkError> {
         // Ensure the global is the correct type (i32 or i64)
         let _ = get_integer_global_type_from_import(import)?;
 
-        match group.resolve_exported_symbol(import.name()) {
+        match group.resolve_exported_symbol(store, import.name()) {
             Some((module_handle, export)) => {
                 let ExternType::Function(_) = export.ty(store) else {
                     return Err(LinkError::ExportMustBeFunction(
@@ -2643,7 +3010,12 @@ impl InstanceGroupState {
             &well_known_imports,
         )?;
 
-        let instance = Instance::new(store, &module, &imports)?;
+        let instance = Instance::new_with_export_names(
+            store,
+            &module,
+            &imports,
+            DYNAMIC_INSTANCE_INITIAL_EXPORTS,
+        )?;
 
         let instance_handles = WasiModuleInstanceHandles::new(
             self.memory.clone(),
@@ -2756,7 +3128,12 @@ impl InstanceGroupState {
             pending_resolutions,
         )?;
 
-        let instance = Instance::new(store, &dl_module.module, &imports)?;
+        let instance = Instance::new_with_export_names(
+            store,
+            &dl_module.module,
+            &imports,
+            DYNAMIC_INSTANCE_INITIAL_EXPORTS,
+        )?;
 
         // This is a non-main instance of a side module, so it needs a new TLS area
         let tls_base = call_initialization_function::<i32>(&instance, store, "__wasix_init_tls")?
@@ -2794,18 +3171,19 @@ impl InstanceGroupState {
         trace!("Finalizing pending functions");
 
         for pending in &pending_resolutions.functions {
-            let func = self
-                .instance(pending.resolved_from)
-                .exports
-                .get_function(&pending.name)
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "Internal error: failed to resolve exported function {}: {e:?}",
-                        pending.name
-                    )
-                });
+            let func = lookup_exported_function(
+                self.instance(pending.resolved_from),
+                store,
+                &pending.name,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "Internal error: failed to resolve exported function {}: {e:?}",
+                    pending.name
+                )
+            });
 
-            self.place_in_function_table_at(store, func.clone(), pending.function_table_index)
+            self.place_in_function_table_at(store, func, pending.function_table_index)
                 .map_err(LinkError::TableAllocationError)?;
 
             trace!(?pending, "Placed pending function in table");
@@ -2849,11 +3227,11 @@ impl InstanceGroupState {
             panic!("Internal error: module {resolved_from:?} not loaded by this group")
         });
 
-        let func = instance.exports.get_function(name).unwrap_or_else(|e| {
+        let func = lookup_exported_function(instance, store, name).unwrap_or_else(|e| {
             panic!("Internal error: failed to resolve exported function {name}: {e:?}")
         });
 
-        self.place_in_function_table_at(store, func.clone(), function_table_index)
+        self.place_in_function_table_at(store, func, function_table_index)
             .map_err(LinkError::TableAllocationError)?;
 
         Ok(())
@@ -2936,24 +3314,27 @@ impl InstanceGroupState {
         Ok(())
     }
 
-    fn resolve_exported_symbol(&self, symbol: &str) -> Option<(ModuleHandle, &Extern)> {
-        if let Some(export) = self
-            .main_instance()
-            .and_then(|instance| instance.exports.get_extern(symbol))
+    fn resolve_exported_symbol(
+        &self,
+        store: &mut impl AsStoreMut,
+        symbol: &str,
+    ) -> Option<(ModuleHandle, Extern)> {
+        if let Some(instance) = self.main_instance()
+            && let Some(export) = instance.lookup_export(store, symbol)
         {
             trace!(symbol, from = ?MAIN_MODULE_HANDLE, ?export, "Resolved exported symbol");
-            Some((MAIN_MODULE_HANDLE, export))
-        } else {
-            for (handle, dl_instance) in &self.side_instances {
-                if let Some(export) = dl_instance.instance.exports.get_extern(symbol) {
-                    trace!(symbol, from = ?handle, ?export, "Resolved exported symbol");
-                    return Some((*handle, export));
-                }
-            }
-
-            trace!(symbol, "Failed to resolve exported symbol");
-            None
+            return Some((MAIN_MODULE_HANDLE, export));
         }
+
+        for (handle, dl_instance) in &self.side_instances {
+            if let Some(export) = dl_instance.instance.lookup_export(store, symbol) {
+                trace!(symbol, from = ?handle, ?export, "Resolved exported symbol");
+                return Some((*handle, export));
+            }
+        }
+
+        trace!(symbol, "Failed to resolve exported symbol");
+        None
     }
 
     // This function populates the imports object for a single module from the given
@@ -3108,11 +3489,12 @@ impl InstanceGroupState {
 
             match resolution {
                 InProgressSymbolResolution::Function(module_handle) => {
-                    let func = self
-                        .instance(*module_handle)
-                        .exports
-                        .get_function(import.name())
-                        .expect("Internal error: bad in-progress symbol resolution");
+                    let func = lookup_exported_function(
+                        self.instance(*module_handle),
+                        store,
+                        import.name(),
+                    )
+                    .expect("Internal error: bad in-progress symbol resolution");
                     imports.define(import.module(), import.name(), func.clone());
                     linker_state.symbol_resolution_records.insert(
                         SymbolResolutionKey::Needed(key.clone()),
@@ -3207,14 +3589,15 @@ impl InstanceGroupState {
                 }
 
                 InProgressSymbolResolution::FuncGlobal(module_handle) => {
-                    let func = self
-                        .instance(*module_handle)
-                        .exports
-                        .get_function(import.name())
-                        .expect("Internal error: bad in-progress symbol resolution");
+                    let func = lookup_exported_function(
+                        self.instance(*module_handle),
+                        store,
+                        import.name(),
+                    )
+                    .expect("Internal error: bad in-progress symbol resolution");
 
                     let func_handle = self
-                        .append_to_function_table(store, func.clone())
+                        .append_to_function_table(store, func)
                         .map_err(LinkError::TableAllocationError)?;
                     trace!(
                         ?module_handle,
@@ -3408,11 +3791,8 @@ impl InstanceGroupState {
                                 ?resolved_from,
                                 "Already have instance to resolve from"
                             );
-                            instance
-                                .exports
-                                .get_function(import.name())
+                            lookup_exported_function(instance, store, import.name())
                                 .expect("Internal error: failed to get exported function")
-                                .clone()
                         }
                         // We may be loading a module tree, and the instance from which
                         // we're supposed to import the function may not exist yet, so
@@ -3452,15 +3832,14 @@ impl InstanceGroupState {
                     function_table_index,
                 } => {
                     let func = self.try_instance(*resolved_from).map(|instance| {
-                        instance
-                            .exports
-                            .get_function(import.name())
-                            .unwrap_or_else(|e| {
+                        lookup_exported_function(instance, store, import.name()).unwrap_or_else(
+                            |e| {
                                 panic!(
                                     "Internal error: failed to resolve function {}: {e:?}",
                                     import.name()
                                 )
-                            })
+                            },
+                        )
                     });
                     match func {
                         Some(func) => {
@@ -3470,12 +3849,8 @@ impl InstanceGroupState {
                                 function_table_index,
                                 "Placing function pointer into table"
                             );
-                            self.place_in_function_table_at(
-                                store,
-                                func.clone(),
-                                *function_table_index,
-                            )
-                            .map_err(LinkError::TableAllocationError)?;
+                            self.place_in_function_table_at(store, func, *function_table_index)
+                                .map_err(LinkError::TableAllocationError)?;
                         }
                         None => {
                             trace!(
@@ -3620,7 +3995,7 @@ impl InstanceGroupState {
         allow_hidden: bool,
     ) -> Result<PartiallyResolvedExport, ResolveError> {
         trace!(from = ?module_handle, symbol, "Resolving export from instance");
-        let export = instance.exports.get_extern(symbol).ok_or_else(|| {
+        let export = instance.lookup_export(store, symbol).ok_or_else(|| {
             trace!(from = ?module_handle, symbol, "Not found");
             ResolveError::MissingExport
         })?;
@@ -3638,12 +4013,15 @@ impl InstanceGroupState {
         match export.ty(store) {
             ExternType::Function(_) => {
                 trace!(from = ?module_handle, symbol, "Found function");
-                Ok(PartiallyResolvedExport::Function(
-                    Function::get_self_from_extern(export).unwrap().clone(),
-                ))
+                let Extern::Function(function) = export else {
+                    unreachable!("export type and value disagreed")
+                };
+                Ok(PartiallyResolvedExport::Function(function))
             }
             ty @ ExternType::Global(_) => {
-                let global = Global::get_self_from_extern(export).unwrap();
+                let Extern::Global(global) = export else {
+                    unreachable!("export type and value disagreed")
+                };
                 let value = match global.get(store) {
                     Value::I32(value) => value as u64,
                     Value::I64(value) => value as u64,
@@ -3712,7 +4090,7 @@ impl InstanceGroupState {
                     None => {
                         trace!(?requesting_module, name, "Resolving stub function");
 
-                        let (data, store) = env.data_and_store_mut();
+                        let (data, mut store) = env.data_and_store_mut();
                         let env_inner = data.inner();
                         // Safe to unwrap since we already know we're doing DL
                         let linker = env_inner.linker().unwrap();
@@ -3777,12 +4155,12 @@ impl InstanceGroupState {
                                     return Err(mk_error());
                                 }
 
-                                let func = group_state
-                                    .instance(*resolved_from)
-                                    .exports
-                                    .get_function(&name)
-                                    .unwrap()
-                                    .clone();
+                                let func = lookup_exported_function(
+                                    group_state.instance(*resolved_from),
+                                    &mut store,
+                                    &name,
+                                )
+                                .unwrap();
                                 *resolved_guard = Some(Some(func.clone()));
                                 func
                             }
@@ -3790,7 +4168,7 @@ impl InstanceGroupState {
                                 trace!(?requesting_module, name, "Resolving function");
 
                                 let Some((resolved_from, export)) =
-                                    group_state.resolve_exported_symbol(name.as_str())
+                                    group_state.resolve_exported_symbol(&mut store, name.as_str())
                                 else {
                                     trace!(?requesting_module, name, "Failed to resolve symbol");
                                     *resolved_guard = Some(None);
@@ -4257,13 +4635,44 @@ fn set_integer_global(
     Ok(())
 }
 
+/// Resolves a function from either the small eager set or the VM's complete
+/// export metadata. Returning an owned handle is important: deferred lookup
+/// may populate the instance's identity cache while the caller holds only an
+/// immutable `Instance` reference.
+fn lookup_exported_function(
+    instance: &Instance,
+    store: &mut impl AsStoreMut,
+    name: &str,
+) -> Result<Function, ExportError> {
+    match instance.lookup_export(store, name) {
+        Some(Extern::Function(function)) => Ok(function),
+        Some(_) => Err(ExportError::IncompatibleType),
+        None => Err(ExportError::Missing(name.to_string())),
+    }
+}
+
+fn lookup_exported_global(
+    instance: &Instance,
+    store: &mut impl AsStoreMut,
+    name: &str,
+) -> Result<Global, ExportError> {
+    match instance.lookup_export(store, name) {
+        Some(Extern::Global(global)) => Ok(global),
+        Some(_) => Err(ExportError::IncompatibleType),
+        None => Err(ExportError::Missing(name.to_string())),
+    }
+}
+
 fn call_initialization_function<Ret: WasmTypeList>(
     instance: &Instance,
     store: &mut impl AsStoreMut,
     name: &str,
 ) -> Result<Option<Ret>, LinkError> {
-    match instance.exports.get_typed_function::<(), Ret>(store, name) {
-        Ok(f) => {
+    match lookup_exported_function(instance, store, name) {
+        Ok(function) => {
+            let f = function
+                .typed::<(), Ret>(store)
+                .map_err(|_| LinkError::InitFuncWithInvalidSignature(name.to_string()))?;
             let ret = f
                 .call(store)
                 .map_err(|e| LinkError::InitFunctionFailed(name.to_string(), e))?;
@@ -4280,7 +4689,7 @@ fn get_tls_base_export(
     instance: &Instance,
     store: &mut impl AsStoreMut,
 ) -> Result<Option<u64>, LinkError> {
-    match instance.exports.get_global("__tls_base") {
+    match lookup_exported_global(instance, store, "__tls_base") {
         Ok(global) => match global.get(store) {
             Value::I32(x) => Ok(Some(x as u64)),
             Value::I64(x) => Ok(Some(x as u64)),
@@ -4288,6 +4697,143 @@ fn get_tls_base_export(
         },
         Err(ExportError::Missing(_)) => Ok(None),
         Err(ExportError::IncompatibleType) => Err(LinkError::BadTlsBaseExport),
+    }
+}
+
+#[cfg(test)]
+mod dynamic_instance_export_tests {
+    use std::collections::HashSet;
+
+    use super::DYNAMIC_INSTANCE_INITIAL_EXPORTS;
+
+    #[test]
+    fn eager_exports_cover_every_runtime_handle_lookup_without_duplicates() {
+        const HANDLE_EXPORTS: &[&str] = &[
+            "_start",
+            "_initialize",
+            "wasi_thread_start",
+            "__wasm_signal",
+            "asyncify_start_unwind",
+            "asyncify_stop_unwind",
+            "asyncify_start_rewind",
+            "asyncify_stop_rewind",
+            "asyncify_get_state",
+        ];
+
+        let eager: HashSet<_> = DYNAMIC_INSTANCE_INITIAL_EXPORTS.iter().copied().collect();
+        assert_eq!(eager.len(), DYNAMIC_INSTANCE_INITIAL_EXPORTS.len());
+        for name in HANDLE_EXPORTS {
+            assert!(
+                eager.contains(name),
+                "runtime handle export {name} must be materialized eagerly"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod single_slot_broadcast_tests {
+    use std::{sync::Arc, thread};
+
+    use super::{SingleSlotBroadcast, SingleSlotBroadcastInner};
+
+    #[test]
+    fn delivers_every_broadcast_to_every_existing_reader() {
+        let mut sender = SingleSlotBroadcast::new();
+        let mut first = sender.add_rx();
+        let mut second = sender.add_rx();
+
+        assert_eq!(sender.try_broadcast(41), Ok(()));
+        assert_eq!(first.recv(), Ok(41));
+        assert_eq!(second.recv(), Ok(41));
+
+        assert_eq!(sender.try_broadcast(42), Ok(()));
+        assert_eq!(second.recv(), Ok(42));
+        assert_eq!(first.recv(), Ok(42));
+    }
+
+    #[test]
+    fn rejects_a_full_slot_without_partial_delivery() {
+        let mut sender = SingleSlotBroadcast::new();
+        let mut first = sender.add_rx();
+        let mut second = sender.add_rx();
+
+        assert_eq!(sender.try_broadcast("first"), Ok(()));
+        assert_eq!(first.recv(), Ok("first"));
+        assert_eq!(sender.try_broadcast("rejected"), Err("rejected"));
+        assert_eq!(second.recv(), Ok("first"));
+
+        assert_eq!(sender.try_broadcast("next"), Ok(()));
+        assert_eq!(first.recv(), Ok("next"));
+        assert_eq!(second.recv(), Ok("next"));
+    }
+
+    #[test]
+    fn reader_added_to_an_occupied_channel_only_sees_future_values() {
+        let mut sender = SingleSlotBroadcast::new();
+        let mut existing = sender.add_rx();
+        assert_eq!(sender.try_broadcast(1), Ok(()));
+
+        let mut added_later = sender.add_rx();
+        assert_eq!(existing.recv(), Ok(1));
+        assert_eq!(sender.try_broadcast(2), Ok(()));
+        assert_eq!(added_later.recv(), Ok(2));
+        assert_eq!(existing.recv(), Ok(2));
+    }
+
+    #[test]
+    fn dropping_readers_updates_count_and_releases_the_slot() {
+        let mut sender = SingleSlotBroadcast::new();
+        let first = sender.add_rx();
+        let second = sender.add_rx();
+        assert_eq!(sender.rx_count(), 2);
+
+        assert_eq!(sender.try_broadcast(1), Ok(()));
+        drop(first);
+        assert_eq!(sender.rx_count(), 1);
+        assert_eq!(sender.try_broadcast(2), Err(2));
+
+        drop(second);
+        assert_eq!(sender.rx_count(), 0);
+        assert_eq!(sender.try_broadcast(3), Ok(()));
+
+        let mut replacement = sender.add_rx();
+        assert_eq!(sender.rx_count(), 1);
+        assert_eq!(sender.try_broadcast(4), Ok(()));
+        assert_eq!(replacement.recv(), Ok(4));
+    }
+
+    #[test]
+    fn closing_sender_wakes_a_blocked_reader() {
+        let mut sender = SingleSlotBroadcast::<u8>::new();
+        let mut receiver = sender.add_rx();
+        let inner = Arc::clone(&receiver.inner);
+
+        let waiter = thread::spawn(move || receiver.recv());
+        wait_until_reader_blocks(&inner);
+        drop(sender);
+
+        assert_eq!(waiter.join().unwrap(), Err(std::sync::mpsc::RecvError));
+    }
+
+    #[test]
+    fn closing_sender_preserves_an_outstanding_delivery() {
+        let mut sender = SingleSlotBroadcast::new();
+        let mut receiver = sender.add_rx();
+        assert_eq!(sender.try_broadcast(42), Ok(()));
+        drop(sender);
+
+        assert_eq!(receiver.recv(), Ok(42));
+        assert_eq!(receiver.recv(), Err(std::sync::mpsc::RecvError));
+    }
+
+    fn wait_until_reader_blocks<T>(inner: &Arc<SingleSlotBroadcastInner<T>>) {
+        loop {
+            if inner.lock().waiting_readers != 0 {
+                return;
+            }
+            thread::yield_now();
+        }
     }
 }
 
@@ -4347,5 +4893,34 @@ mod memory_allocator_tests {
         // Another small allocation, but this time it won't fit on page 5
         let addr = allocator.allocate(&memory, &mut store, 4096, 512).unwrap();
         assert_eq!(addr, 2 * WASM_PAGE_SIZE + 512);
+    }
+}
+
+#[cfg(all(test, feature = "sys"))]
+mod shared_exec_memory_capability_tests {
+    use wasmer::sys::{BaseTunables, NativeEngineExt};
+    use wasmer::{Engine, Memory, MemoryType, Pages, Store, WASM_PAGE_SIZE};
+
+    use super::{LinkError, reserve_exec_memory_window};
+
+    #[test]
+    fn unsupported_remap_capability_rejects_before_exec_window_growth() {
+        let mut engine = Engine::default();
+        engine.set_tunables(BaseTunables {
+            static_memory_bound: Pages(0),
+            static_memory_offset_guard_size: 0,
+            dynamic_memory_offset_guard_size: 0,
+        });
+        let mut store = Store::new(engine);
+        let memory =
+            Memory::new(&mut store, MemoryType::new(Pages(1), Some(Pages(2)), true)).unwrap();
+        let size_before = memory.size(&store);
+
+        let error =
+            reserve_exec_memory_window(&memory, &mut store, (WASM_PAGE_SIZE * 2) as u64, true)
+                .expect_err("dynamic memory must be rejected before exec reservation growth");
+
+        assert!(matches!(error, LinkError::SharedMemoryExecReservation(_)));
+        assert_eq!(memory.size(&store), size_before);
     }
 }

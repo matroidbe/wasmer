@@ -6,6 +6,7 @@
 //! `Table` is to WebAssembly tables what `Memory` is to WebAssembly linear memories.
 
 use crate::Trap;
+use crate::VMCallerCheckedAnyfunc;
 use crate::VMExternRef;
 use crate::VMFuncRef;
 use crate::store::MaybeInstanceOwned;
@@ -14,6 +15,7 @@ use bytesize::ByteSize;
 use std::cell::UnsafeCell;
 use std::convert::TryFrom;
 use std::fmt;
+use std::ptr;
 use std::ptr::NonNull;
 use wasmer_types::TableStyle;
 use wasmer_types::{TableType, TrapCode, Type as ValType};
@@ -75,6 +77,7 @@ const TABLE_MAX_SIZE: usize = ByteSize::mib(128).as_u64() as usize;
 #[derive(Debug)]
 pub struct VMTable {
     vec: Vec<RawTableElement>,
+    anyfuncs: Option<Vec<VMCallerCheckedAnyfunc>>,
     maximum: Option<u32>,
     /// The WebAssembly table description.
     table: TableType,
@@ -152,9 +155,16 @@ impl VMTable {
                 .map_err(|_| "Table minimum is bigger than usize".to_string())?;
             let mut vec = vec![RawTableElement::default(); table_minimum];
             let base = vec.as_mut_ptr();
+            let mut anyfuncs = match table.ty {
+                ValType::FuncRef => Some(vec![VMCallerCheckedAnyfunc::null(); table_minimum]),
+                ValType::ExternRef => None,
+                _ => unreachable!("table type was already validated"),
+            };
+            let anyfuncs_base = Self::anyfuncs_base(&mut anyfuncs);
             match style {
                 TableStyle::CallerChecksSignature => Ok(Self {
                     vec,
+                    anyfuncs,
                     maximum: table.maximum,
                     table: *table,
                     style: style.clone(),
@@ -164,17 +174,27 @@ impl VMTable {
                             let td = ptr.as_mut();
                             td.base = base as _;
                             td.current_elements = table_minimum as _;
+                            td.anyfuncs = anyfuncs_base;
                         }
                         MaybeInstanceOwned::Instance(table_loc)
                     } else {
                         MaybeInstanceOwned::Host(Box::new(UnsafeCell::new(VMTableDefinition {
                             base: base as _,
                             current_elements: table_minimum as _,
+                            anyfuncs: anyfuncs_base,
                         })))
                     },
                 }),
             }
         }
+    }
+
+    fn anyfuncs_base(
+        anyfuncs: &mut Option<Vec<VMCallerCheckedAnyfunc>>,
+    ) -> *mut VMCallerCheckedAnyfunc {
+        anyfuncs
+            .as_mut()
+            .map_or(ptr::null_mut(), |anyfuncs| anyfuncs.as_mut_ptr())
     }
 
     /// Get the `VMTableDefinition`.
@@ -221,15 +241,25 @@ impl VMTable {
             return Some(size);
         }
 
+        let init_anyfunc = match &init_value {
+            TableElement::FuncRef(funcref) => VMCallerCheckedAnyfunc::from_funcref(*funcref),
+            TableElement::ExternRef(_) => VMCallerCheckedAnyfunc::null(),
+        };
         self.vec
             .resize(usize::try_from(new_len).unwrap(), init_value.into());
+        if let Some(anyfuncs) = self.anyfuncs.as_mut() {
+            anyfuncs.resize(usize::try_from(new_len).unwrap(), init_anyfunc);
+        }
+        let base = self.vec.as_mut_ptr() as _;
+        let anyfuncs_base = Self::anyfuncs_base(&mut self.anyfuncs);
 
         // update table definition
         unsafe {
             let mut td_ptr = self.get_vm_table_definition();
             let td = td_ptr.as_mut();
             td.current_elements = new_len;
-            td.base = self.vec.as_mut_ptr() as _;
+            td.base = base;
+            td.anyfuncs = anyfuncs_base;
         }
         Some(size)
     }
@@ -271,7 +301,16 @@ impl VMTable {
                         *slot = r.into();
                     }
                     (ValType::FuncRef, r @ TableElement::FuncRef(_)) => {
+                        let anyfunc = match &r {
+                            TableElement::FuncRef(funcref) => {
+                                VMCallerCheckedAnyfunc::from_funcref(*funcref)
+                            }
+                            _ => unreachable!("matched TableElement::FuncRef"),
+                        };
                         *slot = r.into();
+                        if let Some(anyfuncs) = self.anyfuncs.as_mut() {
+                            anyfuncs[index as usize] = anyfunc;
+                        }
                     }
                     // This path should never be hit by the generated code due to Wasm
                     // validation.
@@ -279,7 +318,6 @@ impl VMTable {
                         panic!("Attempted to set a table of type {ty} with the value {v:?}")
                     }
                 };
-
                 Ok(())
             }
             None => Err(Trap::lib(TrapCode::TableAccessOutOfBounds)),
@@ -394,6 +432,11 @@ impl VMTable {
 #[cfg(test)]
 mod tests {
     use super::{TableElement, VMTable};
+    use crate::{
+        VMCallerCheckedAnyfunc, VMContext, VMFunctionBody, VMFunctionContext, VMSignatureHash,
+    };
+    use std::ptr::NonNull;
+    use wasmer_types::RawValue;
     use wasmer_types::{TableStyle, TableType, Type};
 
     #[test]
@@ -402,5 +445,72 @@ mod tests {
         ty.readonly = true;
         let mut table = VMTable::new(&ty, &TableStyle::CallerChecksSignature).unwrap();
         assert_eq!(table.grow(0, TableElement::FuncRef(None)), None);
+    }
+
+    unsafe extern "C" fn test_trampoline(
+        _vmctx: *mut VMContext,
+        _callee: *const VMFunctionBody,
+        _values: *mut RawValue,
+    ) {
+    }
+
+    fn test_anyfunc(signature: u32) -> VMCallerCheckedAnyfunc {
+        VMCallerCheckedAnyfunc {
+            func_ptr: NonNull::<VMFunctionBody>::dangling().as_ptr(),
+            type_signature_hash: VMSignatureHash::new(signature),
+            vmctx: VMFunctionContext {
+                host_env: 1usize as *mut std::ffi::c_void,
+            },
+            call_trampoline: test_trampoline,
+        }
+    }
+
+    #[test]
+    fn funcref_table_exposes_anyfunc_shadow() {
+        let ty = TableType::new(Type::FuncRef, 1, Some(3));
+        let mut table = VMTable::new(&ty, &TableStyle::CallerChecksSignature).unwrap();
+
+        unsafe {
+            let definition = table.vmtable().as_ref();
+            assert!(!definition.anyfuncs.is_null());
+            assert!(definition.anyfuncs.read().func_ptr.is_null());
+        }
+
+        let anyfunc = test_anyfunc(7);
+        let funcref = crate::VMFuncRef(NonNull::from(&anyfunc));
+        table.set(0, TableElement::FuncRef(Some(funcref))).unwrap();
+
+        unsafe {
+            let definition = table.vmtable().as_ref();
+            assert_eq!(definition.anyfuncs.read(), anyfunc);
+        }
+    }
+
+    #[test]
+    fn funcref_table_grow_updates_anyfunc_shadow_pointer_and_entries() {
+        let ty = TableType::new(Type::FuncRef, 1, Some(3));
+        let mut table = VMTable::new(&ty, &TableStyle::CallerChecksSignature).unwrap();
+        let anyfunc = test_anyfunc(9);
+        let funcref = crate::VMFuncRef(NonNull::from(&anyfunc));
+
+        assert_eq!(table.grow(2, TableElement::FuncRef(Some(funcref))), Some(1));
+
+        unsafe {
+            let definition = table.vmtable().as_ref();
+            assert!(!definition.anyfuncs.is_null());
+            assert!(definition.anyfuncs.read().func_ptr.is_null());
+            assert_eq!(definition.anyfuncs.add(1).read(), anyfunc);
+            assert_eq!(definition.anyfuncs.add(2).read(), anyfunc);
+        }
+    }
+
+    #[test]
+    fn externref_table_has_no_anyfunc_shadow() {
+        let ty = TableType::new(Type::ExternRef, 1, Some(1));
+        let table = VMTable::new(&ty, &TableStyle::CallerChecksSignature).unwrap();
+
+        unsafe {
+            assert!(table.vmtable().as_ref().anyfuncs.is_null());
+        }
     }
 }

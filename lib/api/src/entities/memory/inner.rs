@@ -170,6 +170,18 @@ impl BackendMemory {
         })
     }
 
+    #[inline]
+    pub fn supports_persistent_shared_fixed_remap(&self, store: &impl AsStoreRef) -> bool {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.supports_persistent_shared_fixed_remap(store),
+            #[cfg(feature = "v8")]
+            Self::V8(_) => false,
+            #[cfg(feature = "js")]
+            Self::Js(_) => false,
+        }
+    }
+
     /// Attempts to duplicate this memory (if its clonable) in a new store
     /// (copied memory)
     #[inline]
@@ -202,6 +214,117 @@ impl BackendMemory {
             Self::Js(s) => s
                 .try_copy(store)
                 .map(|new_memory| Self::new_from_existing(new_store, VMMemory::Js(new_memory))),
+        }
+    }
+
+    /// # Safety
+    /// No concurrent linear-memory access or live Rust reference may overlap the replaced range.
+    /// The backing inode must not shrink below its size validated at mapping time; only the
+    /// validated final partial page may extend beyond EOF.
+    #[inline]
+    pub unsafe fn remap_shared_file_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => unsafe {
+                s.remap_shared_file_fixed(store, start, len, file, file_offset)
+            },
+            #[cfg(feature = "v8")]
+            Self::V8(_) => Err(MemoryError::UnsupportedOperation {
+                message:
+                    "fixed file-backed shared memory remapping is only supported by the sys backend"
+                        .to_string(),
+            }),
+            #[cfg(feature = "js")]
+            Self::Js(_) => Err(MemoryError::UnsupportedOperation {
+                message:
+                    "fixed file-backed shared memory remapping is only supported by the sys backend"
+                        .to_string(),
+            }),
+        }
+    }
+
+    /// # Safety
+    /// No concurrent linear-memory access or live Rust reference may overlap the replaced range,
+    /// and the backing inode must not be truncated or replaced below `file_offset + len` while
+    /// accessible.
+    #[inline]
+    pub unsafe fn remap_private_file_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => unsafe {
+                s.remap_private_file_fixed(store, start, len, file, file_offset)
+            },
+            #[cfg(feature = "v8")]
+            Self::V8(_) => Err(MemoryError::UnsupportedOperation {
+                message: "fixed private file remapping is only supported by the sys backend"
+                    .to_string(),
+            }),
+            #[cfg(feature = "js")]
+            Self::Js(_) => Err(MemoryError::UnsupportedOperation {
+                message: "fixed private file remapping is only supported by the sys backend"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// # Safety
+    /// No access or Rust reference may overlap the replaced range.
+    #[inline]
+    pub unsafe fn remap_private_fixed(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: usize,
+        len: usize,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => unsafe { s.remap_private_fixed(store, start, len) },
+            #[cfg(feature = "v8")]
+            Self::V8(_) => Err(MemoryError::UnsupportedOperation {
+                message: "fixed private memory remapping is only supported by the sys backend"
+                    .to_string(),
+            }),
+            #[cfg(feature = "js")]
+            Self::Js(_) => Err(MemoryError::UnsupportedOperation {
+                message: "fixed private memory remapping is only supported by the sys backend"
+                    .to_string(),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn msync(
+        &self,
+        store: &impl AsStoreRef,
+        start: usize,
+        len: usize,
+        flags: i32,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.msync(store, start, len, flags),
+            #[cfg(feature = "v8")]
+            Self::V8(_) => Err(MemoryError::UnsupportedOperation {
+                message: "memory synchronization is only supported by the sys backend".to_string(),
+            }),
+            #[cfg(feature = "js")]
+            Self::Js(_) => Err(MemoryError::UnsupportedOperation {
+                message: "memory synchronization is only supported by the sys backend".to_string(),
+            }),
         }
     }
 

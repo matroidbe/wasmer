@@ -21,7 +21,7 @@ use crate::types::function::{ArchivedCompiledFunctionFrameInfo, CompiledFunction
 use rkyv::vec::ArchivedVec;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, RwLock};
-use wasmer_types::lib::std::{cmp, ops::Deref};
+use wasmer_types::lib::std::ops::Deref;
 use wasmer_types::{
     FrameInfo, LocalFunctionIndex, ModuleInfo, SourceLoc, TrapInformation,
     entity::{BoxedSlice, EntityRef, PrimaryMap},
@@ -61,7 +61,13 @@ pub struct GlobalFrameInfoRegistration {
 #[derive(Debug)]
 struct ModuleInfoFrameInfo {
     start: usize,
-    functions: BTreeMap<usize, FunctionInfo>,
+    /// Function address ranges sorted by their start address.
+    ///
+    /// This is a finished immutable index: a binary search is sufficient for
+    /// trap-time lookup, and contiguous storage avoids one heap node per
+    /// compiled function. Registration validates the ranges before publishing
+    /// the module to the global registry.
+    functions: Box<[FunctionInfo]>,
     module: Arc<ModuleInfo>,
     frame_infos: FrameInfosVariant,
 }
@@ -76,18 +82,16 @@ impl ModuleInfoFrameInfo {
 
     /// Gets a function given a pc
     fn function_info(&self, pc: usize) -> Option<&FunctionInfo> {
-        let (end, func) = self.functions.range(pc..).next()?;
-        if func.start <= pc && pc <= *end {
-            Some(func)
-        } else {
-            None
-        }
+        let insertion = self.functions.partition_point(|func| func.start <= pc);
+        let func = self.functions.get(insertion.checked_sub(1)?)?;
+        (pc <= func.end).then_some(func)
     }
 }
 
 #[derive(Debug)]
 struct FunctionInfo {
     start: usize,
+    end: usize,
     local_index: LocalFunctionIndex,
 }
 
@@ -363,9 +367,7 @@ pub fn register(
     finished_functions: &BoxedSlice<LocalFunctionIndex, FunctionExtent>,
     frame_infos: FrameInfosVariant,
 ) -> Option<GlobalFrameInfoRegistration> {
-    let mut min = usize::MAX;
-    let mut max = 0;
-    let mut functions = BTreeMap::new();
+    let mut functions = Vec::with_capacity(finished_functions.len());
     for (
         i,
         FunctionExtent {
@@ -376,18 +378,36 @@ pub fn register(
     {
         let start = **start as usize;
         // end is "last byte" of the function code
-        let end = start + len - 1;
-        min = cmp::min(min, start);
-        max = cmp::max(max, end);
-        let func = FunctionInfo {
+        let end = start
+            .checked_add(
+                len.checked_sub(1)
+                    .expect("compiled function extent must not be empty"),
+            )
+            .expect("compiled function extent address overflow");
+        functions.push(FunctionInfo {
             start,
+            end,
             local_index: i,
-        };
-        assert!(functions.insert(end, func).is_none());
+        });
     }
     if functions.is_empty() {
         return None;
     }
+
+    functions.sort_unstable_by_key(|func| func.start);
+    for adjacent in functions.windows(2) {
+        assert!(
+            adjacent[0].end < adjacent[1].start,
+            "compiled function extents must be disjoint"
+        );
+    }
+    let min = functions[0].start;
+    let max = functions
+        .iter()
+        .map(|func| func.end)
+        .max()
+        .expect("nonempty function range index");
+    let functions = functions.into_boxed_slice();
 
     let mut info = FRAME_INFO.write().unwrap();
     // First up assert that our chunk of jit functions doesn't collide with
@@ -411,4 +431,84 @@ pub fn register(
     );
     assert!(prev.is_none());
     Some(GlobalFrameInfoRegistration { key: max })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmer_vm::VMFunctionBody;
+
+    fn module_with_ranges(ranges: &[(usize, usize)]) -> ModuleInfoFrameInfo {
+        ModuleInfoFrameInfo {
+            start: ranges.first().map_or(0, |range| range.0),
+            functions: ranges
+                .iter()
+                .enumerate()
+                .map(|(index, &(start, end))| FunctionInfo {
+                    start,
+                    end,
+                    local_index: LocalFunctionIndex::new(index),
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            module: Arc::new(ModuleInfo::default()),
+            frame_infos: FrameInfosVariant::Owned(PrimaryMap::new()),
+        }
+    }
+
+    #[test]
+    fn packed_function_ranges_preserve_boundaries_and_gaps() {
+        let module = module_with_ranges(&[(100, 109), (200, 219)]);
+
+        assert!(module.function_info(99).is_none());
+        assert_eq!(
+            module.function_info(100).unwrap().local_index,
+            LocalFunctionIndex::new(0)
+        );
+        assert_eq!(
+            module.function_info(109).unwrap().local_index,
+            LocalFunctionIndex::new(0)
+        );
+        assert!(module.function_info(110).is_none());
+        assert!(module.function_info(199).is_none());
+        assert_eq!(
+            module.function_info(200).unwrap().local_index,
+            LocalFunctionIndex::new(1)
+        );
+        assert_eq!(
+            module.function_info(219).unwrap().local_index,
+            LocalFunctionIndex::new(1)
+        );
+        assert!(module.function_info(220).is_none());
+    }
+
+    fn extent(start: usize, length: usize) -> FunctionExtent {
+        FunctionExtent {
+            ptr: FunctionBodyPtr(start as *const VMFunctionBody),
+            length,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "compiled function extent must not be empty")]
+    fn registration_rejects_empty_function_extents() {
+        let functions = PrimaryMap::from_iter([extent(0x1000, 0)]).into_boxed_slice();
+        let _ = register(
+            Arc::new(ModuleInfo::default()),
+            &functions,
+            FrameInfosVariant::Owned(PrimaryMap::new()),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "compiled function extents must be disjoint")]
+    fn registration_rejects_overlapping_function_extents() {
+        let functions =
+            PrimaryMap::from_iter([extent(0x1000, 32), extent(0x1010, 32)]).into_boxed_slice();
+        let _ = register(
+            Arc::new(ModuleInfo::default()),
+            &functions,
+            FrameInfosVariant::Owned(PrimaryMap::new()),
+        );
+    }
 }

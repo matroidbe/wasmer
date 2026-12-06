@@ -106,22 +106,25 @@ pub fn proc_spawn_internal(
     let env = ctx.data();
 
     // Fork the current environment and set the new arguments
-    let (mut child_env, handle) = match ctx.data().fork() {
+    let (mut child_env, child_handle, mut child_registration) = match ctx.data().fork_guarded() {
         Ok(x) => x,
         Err(err) => {
             // TODO: evaluate the appropriate error code, document it in the spec.
             return Ok(Err(Errno::Access));
         }
     };
-    let child_process = child_env.process.clone();
     if let Some(args) = args {
-        let mut child_state = env.state.fork();
-        child_state.args = std::sync::Mutex::new(args);
-        child_env.state = Arc::new(child_state);
+        child_env.state = match env.state.fork_with(move |state| {
+            state.args = std::sync::Mutex::new(args);
+        }) {
+            Ok(state) => state,
+            Err(errno) => {
+                warn!(%errno, "could not fork spawned-process state");
+                return Ok(Err(errno));
+            }
+        };
     }
 
-    // Take ownership of this child
-    ctx.data_mut().owned_handles.push(handle);
     let env = ctx.data();
 
     // Preopen
@@ -230,8 +233,25 @@ pub fn proc_spawn_internal(
     // Create the new process
     let bin_factory = Box::new(ctx.data().bin_factory.clone());
     let child_pid = child_env.pid();
+    let child_process = child_env.process.clone();
 
     let mut builder = Some(child_env);
+
+    // Publish the embryonic child before entering arbitrary built-in code or
+    // Wasm instantiation (which may execute a module start function).
+    let tasks = ctx.data().tasks().clone();
+    if let Err(err) = child_registration.commit_child() {
+        error!(child_pid = %child_pid, "failed to publish child process: {err}");
+        return Ok(Err(Errno::Perm));
+    }
+    let launch_execution = match child_process.acquire_execution_guard() {
+        Ok(execution) => execution,
+        Err(err) => {
+            error!(child_pid = %child_pid, "failed to lease child launch: {err}");
+            child_registration.rollback_child(Errno::Canceled.into());
+            return Ok(Err(Errno::Perm));
+        }
+    };
 
     // First we try the built in commands
     let mut process = match bin_factory.try_built_in(name.clone(), Some(&ctx), &mut builder) {
@@ -241,23 +261,29 @@ pub fn proc_spawn_internal(
                 error!("builtin failed - {}", err);
             }
             // Now we actually spawn the process
-            let child_work = bin_factory.spawn(name, builder.take().unwrap());
+            let env = builder.take().unwrap();
 
-            match __asyncify(&mut ctx, None, async move { Ok(child_work.await) })?
-                .map_err(|err| Errno::Unknown)
-            {
-                Ok(Ok(a)) => a,
-                Ok(Err(err)) => return Ok(Err(conv_spawn_err_to_errno(&err))),
-                Err(err) => return Ok(Err(err)),
+            match block_on(bin_factory.spawn(name, env)) {
+                Ok(a) => a,
+                Err(err) => {
+                    let errno = conv_spawn_err_to_errno(&err);
+                    launch_execution.finish(Ok(errno.into()));
+                    child_registration.rollback_child(errno.into());
+                    return Ok(Err(errno));
+                }
             }
         }
     };
 
-    // Add the process to the environment state
-    {
-        let mut inner = ctx.data().process.lock();
-        inner.children.push(child_process);
+    if let Err(err) = launch_execution.monitor(process.clone(), &tasks) {
+        error!(child_pid = %child_pid, "failed to monitor child launch: {err}");
+        child_registration.rollback_child(Errno::Canceled.into());
+        return Ok(Err(Errno::Canceled));
     }
+    child_registration.complete_child_launch(&tasks);
+    // `child_env` owns its main handle for the full task lifetime. The
+    // syscall's construction handle must not leak into the parent epoch.
+    drop(child_handle);
     let env = ctx.data();
     let memory = unsafe { env.memory_view(&ctx) };
 

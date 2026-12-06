@@ -536,17 +536,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bus"
-version = "2.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b7118d0221d84fada881b657c2ddb7cd55108db79c8764c9ee212c0c259b783"
-dependencies = [
- "crossbeam-channel",
- "num_cpus",
- "parking_lot_core",
-]
-
-[[package]]
 name = "bytecheck"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3714,6 +3703,26 @@ dependencies = [
  "indexmap",
  "memchr",
  "ruzstd",
+]
+
+[[package]]
+name = "oliphaunt-wasix-postmaster-executor"
+version = "7.2.0-alpha.2"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dirs",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tracing",
+ "wasmer",
+ "wasmer-types",
+ "wasmer-vm",
+ "wasmer-wasix",
 ]
 
 [[package]]
@@ -7113,6 +7122,7 @@ dependencies = [
  "mio",
  "normpath",
  "object 0.39.1",
+ "oliphaunt-wasix-postmaster-executor",
  "once_cell",
  "opener",
  "parking_lot",
@@ -7162,6 +7172,7 @@ dependencies = [
  "wasmer-wasix",
  "wasmer-wast",
  "webc",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -7578,7 +7589,6 @@ dependencies = [
  "base64 0.22.1",
  "bincode 2.0.1",
  "blake3",
- "bus",
  "bytecheck",
  "bytes",
  "cfg-if",

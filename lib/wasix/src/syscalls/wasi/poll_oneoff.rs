@@ -474,14 +474,9 @@ where
         return Ok(Errno::Success);
     }
 
-    // We use asyncify with a deep sleep to wait on new IO events
-    let res = __asyncify_with_deep_sleep::<M, Result<Vec<EventResult>, Errno>, _>(
-        ctx,
-        Box::pin(trigger),
-    )?;
-    if let AsyncifyAction::Finish(mut ctx, events) = res {
-        let events = events.map(|events| events.into_iter().map(EventResult::into_event).collect());
-        process_events(&ctx, events);
-    }
+    // Wait on new IO events while still processing signals.
+    let events = __asyncify(&mut ctx, None, Box::pin(trigger))?;
+    let events = events.map(|events| events.into_iter().map(EventResult::into_event).collect());
+    process_events(&ctx, events);
     Ok(Errno::Success)
 }

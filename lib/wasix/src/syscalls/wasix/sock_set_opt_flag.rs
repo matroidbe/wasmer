@@ -48,6 +48,13 @@ pub(crate) fn sock_set_opt_flag_internal(
         Ok(o) => o,
         Err(_) => return Ok(Err(Errno::Inval)),
     };
+    match (&option, flag) {
+        (crate::net::socket::WasiSocketOption::NoDelay, true) => {}
+        (crate::net::socket::WasiSocketOption::NoDelay, false) => {}
+        (crate::net::socket::WasiSocketOption::KeepAlive, true) => {}
+        (crate::net::socket::WasiSocketOption::KeepAlive, false) => {}
+        _ => {}
+    }
     wasi_try_ok_ok!(__sock_actor_mut(
         ctx,
         sock,

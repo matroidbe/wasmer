@@ -47,9 +47,6 @@ pub struct WasiModuleInstanceHandles {
     /// Points to the start of the TLS area
     pub(crate) tls_base: Option<Global>,
 
-    /// Main function that will be invoked (name = "_start")
-    pub(crate) start: Option<TypedFunction<(), ()>>,
-
     /// Function thats invoked to initialize the WASM module (name = "_initialize")
     // TODO: review allow...
     #[allow(dead_code)]
@@ -140,7 +137,6 @@ impl WasiModuleInstanceHandles {
             stack_low: instance.exports.get_global("__stack_low").cloned().ok(),
             stack_high: instance.exports.get_global("__stack_high").cloned().ok(),
             tls_base: instance.exports.get_global("__tls_base").cloned().ok(),
-            start: instance.exports.get_typed_function(store, "_start").ok(),
             initialize: instance
                 .exports
                 .get_typed_function(store, "_initialize")
@@ -185,6 +181,13 @@ impl WasiModuleInstanceHandles {
 
     pub fn module_clone(&self) -> Module {
         self.instance.module().clone()
+    }
+
+    pub(crate) fn supports_asyncify_stack_rewind(&self) -> bool {
+        self.asyncify_start_unwind.is_some()
+            && self.asyncify_stop_unwind.is_some()
+            && self.asyncify_start_rewind.is_some()
+            && self.asyncify_stop_rewind.is_some()
     }
 
     /// Providers safe access to the memory
@@ -245,6 +248,68 @@ impl From<FunctionLookupError> for Errno {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmer::{Instance, Module, Store, imports};
+
+    fn supports_asyncify_stack_rewind(wat: &str) -> bool {
+        let mut store = Store::default();
+        let module = Module::new(&store, wat).unwrap();
+        let instance = Instance::new(&mut store, &module, &imports! {}).unwrap();
+        let memory = instance.exports.get_memory("memory").unwrap().clone();
+        let handles = WasiModuleInstanceHandles::new(memory, &store, instance, None);
+
+        handles.supports_asyncify_stack_rewind()
+    }
+
+    #[test]
+    fn stack_rewind_is_unsupported_without_exports() {
+        let supported = supports_asyncify_stack_rewind(
+            r#"
+            (module
+              (memory (export "memory") 1)
+            )
+            "#,
+        );
+
+        assert!(!supported);
+    }
+
+    #[test]
+    fn stack_rewind_requires_complete_asyncify_exports() {
+        let supported = supports_asyncify_stack_rewind(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "asyncify_start_unwind") (param i32))
+              (func (export "asyncify_stop_unwind"))
+              (func (export "asyncify_start_rewind") (param i32))
+            )
+            "#,
+        );
+
+        assert!(!supported);
+    }
+
+    #[test]
+    fn stack_rewind_supports_complete_asyncify_exports() {
+        let supported = supports_asyncify_stack_rewind(
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "asyncify_start_unwind") (param i32))
+              (func (export "asyncify_stop_unwind"))
+              (func (export "asyncify_start_rewind") (param i32))
+              (func (export "asyncify_stop_rewind"))
+            )
+            "#,
+        );
+
+        assert!(supported);
+    }
+}
+
 impl WasiModuleTreeHandles {
     /// Can be used to get the `WasiModuleInstanceHandles` of the main module.
     /// If access to the side modules' instance handles is required, one must go
@@ -287,16 +352,6 @@ impl WasiModuleTreeHandles {
         match self {
             WasiModuleTreeHandles::Static(handles) => Some(handles),
             WasiModuleTreeHandles::Dynamic { .. } => None,
-        }
-    }
-
-    /// Helper function to ensure the module isn't dynamically linked, needed since
-    /// we only support a subset of WASIX functionality for dynamically linked modules.
-    /// Specifically, anything that requires asyncify is not supported right now.
-    pub(crate) fn ensure_static_module(&self) -> Result<(), ()> {
-        match self {
-            WasiModuleTreeHandles::Static(_) => Ok(()),
-            _ => Err(()),
         }
     }
 

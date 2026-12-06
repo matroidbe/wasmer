@@ -106,7 +106,6 @@ impl ArtifactBuild {
             translation.function_body_inputs,
             progress_callback,
         )?;
-
         let data_initializers = translation
             .data_initializers
             .iter()
@@ -259,6 +258,126 @@ impl<'a> ArtifactCreate<'a> for ArtifactBuild {
 
     fn serialize(&self) -> Result<Vec<u8>, SerializeError> {
         serialize_module(&self.serializable)
+    }
+}
+
+/// Runtime metadata materialized from a serialized artifact after its code,
+/// relocations, unwind sections, and frame registrations have been installed.
+///
+/// Unlike [`ArtifactBuildFromArchive`], this representation does not retain the
+/// complete serialized archive. It is intended for sealed, precompiled-only
+/// runtimes where re-serialization is neither required nor desirable. Keeping
+/// only the metadata used by later instantiations lets immutable AOT pages be
+/// reclaimed once checked deserialization has completed.
+#[derive(Debug)]
+#[cfg_attr(feature = "artifact-size", derive(loupe::MemoryUsage))]
+pub struct DetachedArtifactBuild {
+    compile_info: CompileModuleInfo,
+    data_initializers: Box<[OwnedDataInitializer]>,
+    cpu_features: u64,
+    // This is staging storage only. Registration transfers the map into the
+    // global trap registry, which then becomes its sole long-lived owner.
+    function_frame_info: Option<PrimaryMap<LocalFunctionIndex, CompiledFunctionFrameInfo>>,
+}
+
+impl DetachedArtifactBuild {
+    /// Materialize only metadata that remains live after allocation and linking.
+    pub fn from_archive(archive: &ArtifactBuildFromArchive) -> Result<Self, DeserializeError> {
+        let archived = archive.cell.borrow_dependent();
+        let data_initializers = rkyv::deserialize::<_, RkyvError>(archived.data_initializers)
+            .map_err(|e| DeserializeError::CorruptedBinary(format!("{e:?}")))?;
+        let function_frame_info = rkyv::deserialize::<_, RkyvError>(
+            &archived.compilation.function_frame_info,
+        )
+        .map_err(|e| DeserializeError::CorruptedBinary(format!("{e:?}")))?;
+
+        Ok(Self {
+            compile_info: archive.compile_info.clone(),
+            data_initializers,
+            cpu_features: archived.cpu_features,
+            function_frame_info: Some(function_frame_info),
+        })
+    }
+
+    /// Transfer frame metadata to the global trap registration.
+    ///
+    /// A detached build stages an owned map only until code registration. The
+    /// returned map must be moved into [`crate::FrameInfosVariant::Owned`] so
+    /// the detached artifact does not retain a duplicate of all trap and
+    /// address-map allocations.
+    pub(crate) fn take_frame_info_for_registration(
+        &mut self,
+    ) -> Result<PrimaryMap<LocalFunctionIndex, CompiledFunctionFrameInfo>, DeserializeError> {
+        self.function_frame_info.take().ok_or_else(|| {
+            DeserializeError::Generic(
+                "detached artifact frame metadata was already transferred before registration"
+                    .to_string(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    /// Construct a detached build with frame metadata for engine ownership tests.
+    pub(crate) fn for_frame_info_test(
+        function_frame_info: PrimaryMap<LocalFunctionIndex, CompiledFunctionFrameInfo>,
+    ) -> Self {
+        Self {
+            compile_info: CompileModuleInfo {
+                features: Features::default(),
+                module: Arc::new(ModuleInfo::default()),
+                memory_styles: PrimaryMap::new(),
+                table_styles: PrimaryMap::new(),
+            },
+            data_initializers: Vec::new().into_boxed_slice(),
+            cpu_features: 0,
+            function_frame_info: Some(function_frame_info),
+        }
+    }
+}
+
+impl<'a> ArtifactCreate<'a> for DetachedArtifactBuild {
+    type OwnedDataInitializer = &'a OwnedDataInitializer;
+    type OwnedDataInitializerIterator = core::slice::Iter<'a, OwnedDataInitializer>;
+
+    fn create_module_info(&self) -> Arc<ModuleInfo> {
+        self.compile_info.module.clone()
+    }
+
+    fn set_module_info_name(&mut self, name: String) -> bool {
+        Arc::get_mut(&mut self.compile_info.module).is_some_and(|module_info| {
+            module_info.name = Some(name);
+            true
+        })
+    }
+
+    fn module_info(&self) -> &ModuleInfo {
+        &self.compile_info.module
+    }
+
+    fn features(&self) -> &Features {
+        &self.compile_info.features
+    }
+
+    fn cpu_features(&self) -> EnumSet<CpuFeature> {
+        EnumSet::from_u64(self.cpu_features)
+    }
+
+    fn data_initializers(&'a self) -> Self::OwnedDataInitializerIterator {
+        self.data_initializers.iter()
+    }
+
+    fn memory_styles(&self) -> &PrimaryMap<MemoryIndex, MemoryStyle> {
+        &self.compile_info.memory_styles
+    }
+
+    fn table_styles(&self) -> &PrimaryMap<TableIndex, TableStyle> {
+        &self.compile_info.table_styles
+    }
+
+    fn serialize(&self) -> Result<Vec<u8>, SerializeError> {
+        Err(SerializeError::Generic(
+            "detached runtime artifacts cannot be re-serialized".to_string(),
+        ))
     }
 }
 

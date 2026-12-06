@@ -50,6 +50,20 @@ pub(crate) fn fd_filestat_set_size_internal(
             Kind::File { handle, .. } => {
                 if let Some(handle) = handle {
                     let mut handle = handle.write().unwrap();
+                    #[cfg(feature = "host-fs")]
+                    let _shared_mapping_guard = {
+                        let host_file = handle
+                            .upcast_any_ref()
+                            .downcast_ref::<virtual_fs::host_fs::File>()
+                            .map(|file| file.try_clone_std_file())
+                            .transpose()
+                            .map_err(crate::utils::map_io_err)?;
+                        host_file
+                            .as_ref()
+                            .map(|file| state.guard_shared_mapping_file_shrink(file, st_size))
+                            .transpose()?
+                            .flatten()
+                    };
                     handle.set_len(st_size).map_err(fs_error_into_wasi_err)?;
                 } else {
                     return Err(Errno::Badf);

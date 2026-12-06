@@ -224,6 +224,49 @@ pub unsafe extern "C" fn wasmer_vm_imported_memory32_size(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmer_vm_host_bzero(dst: *mut c_void, len: usize) {
+    unsafe {
+        std::ptr::write_bytes(dst, 0, len);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmer_vm_host_memset(
+    dst: *mut c_void,
+    value: i32,
+    len: usize,
+) -> *mut c_void {
+    unsafe {
+        std::ptr::write_bytes(dst, value as u8, len);
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmer_vm_host_memcpy(
+    dst: *mut c_void,
+    src: *const c_void,
+    len: usize,
+) -> *mut c_void {
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), len);
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmer_vm_host_memmove(
+    dst: *mut c_void,
+    src: *const c_void,
+    len: usize,
+) -> *mut c_void {
+    unsafe {
+        std::ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), len);
+    }
+    dst
+}
+
 /// Implementation of `table.copy`.
 ///
 /// # Safety
@@ -983,6 +1026,10 @@ pub fn function_pointer(libcall: LibCall) -> usize {
         LibCall::Memory32Init => wasmer_vm_memory32_init as *const () as usize,
         LibCall::DataDrop => wasmer_vm_data_drop as *const () as usize,
         LibCall::Probestack => WASMER_VM_PROBESTACK as *const () as usize,
+        LibCall::HostBzero => wasmer_vm_host_bzero as *const () as usize,
+        LibCall::HostMemset => wasmer_vm_host_memset as *const () as usize,
+        LibCall::HostMemcpy => wasmer_vm_host_memcpy as *const () as usize,
+        LibCall::HostMemmove => wasmer_vm_host_memmove as *const () as usize,
         LibCall::RaiseTrap => wasmer_vm_raise_trap as *const () as usize,
         LibCall::Memory32AtomicWait32 => wasmer_vm_memory32_atomic_wait32 as *const () as usize,
         LibCall::ImportedMemory32AtomicWait32 => {

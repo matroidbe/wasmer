@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use crate::{InterestHandler, InterestType};
+use crate::{InterestHandler, InterestType, InterestWakerMap, MultiplexedInterestHandler};
 
 pub enum SelectorModification {
     Add {
@@ -21,6 +21,10 @@ pub enum SelectorModification {
     Replace {
         token: Token,
         handler: Box<dyn InterestHandler + Send + Sync>,
+    },
+    AttachWakerMap {
+        token: Token,
+        waker_map: InterestWakerMap,
     },
     PushInterest {
         token: Token,
@@ -60,6 +64,13 @@ impl SelectorModification {
 
                 lookup.insert(token, handler);
             }
+            SelectorModification::AttachWakerMap { token, waker_map } => {
+                if let Some(last) = lookup.remove(&token) {
+                    lookup.insert(token, MultiplexedInterestHandler::new(last, waker_map));
+                } else {
+                    lookup.insert(token, Box::new(waker_map));
+                }
+            }
             SelectorModification::PushInterest { token, interest } => {
                 if let Some(handler) = lookup.get_mut(&token) {
                     handler.push_interest(interest);
@@ -80,6 +91,10 @@ impl std::fmt::Debug for SelectorModification {
             SelectorModification::Replace { token, .. } => {
                 f.debug_struct("Replace").field("token", token).finish()
             }
+            SelectorModification::AttachWakerMap { token, .. } => f
+                .debug_struct("AttachWakerMap")
+                .field("token", token)
+                .finish(),
             SelectorModification::PushInterest { token, interest } => f
                 .debug_struct("PushInterest")
                 .field("token", token)
@@ -151,14 +166,21 @@ impl Selector {
 
         // CONCURRENCY: This should never result in a deadlock, as long as source.deregister does not call remove or add again.
         let inner_registry = self.registry.lock().unwrap();
-        match source.register(&inner_registry, token, interests) {
-            Ok(()) => {}
+        let registration = match source.register(&inner_registry, token, interests) {
+            Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 source.deregister(&inner_registry).ok();
-                source.register(&inner_registry, token, interests)?;
+                source.register(&inner_registry, token, interests)
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
         };
+        drop(inner_registry);
+        if let Err(err) = registration {
+            // Balance the already queued Add. Remove wakes the idle poll loop,
+            // so the rejected handler is not retained waiting for another edge.
+            self.queue_modification(SelectorModification::Remove { token });
+            return Err(err);
+        }
 
         Ok(token)
     }
@@ -185,6 +207,10 @@ impl Selector {
         self.queue_modification(SelectorModification::Replace { token, handler });
     }
 
+    pub fn attach_waker_map(&self, token: Token, waker_map: InterestWakerMap) {
+        self.queue_modification(SelectorModification::AttachWakerMap { token, waker_map });
+    }
+
     /// Generate a new unique token
     #[must_use = "the token must be consumed"]
     fn new_token(&self) -> Token {
@@ -193,10 +219,16 @@ impl Selector {
 
     /// Try to process a modification immediately, otherwise queue it up
     fn queue_modification(&self, modification: SelectorModification) {
-        // Replace and PushInterest can cause external code to be called so it is a good idea to process them asap so they don't get delayed too long
+        // Process selector modifications promptly.  Add must wake the poll loop
+        // so the handler is installed even if the registered source is already
+        // ready and no later edge arrives.
         let needs_wakeup = matches!(
             &modification,
-            SelectorModification::PushInterest { .. } | SelectorModification::Replace { .. }
+            SelectorModification::Add { .. }
+                | SelectorModification::Remove { .. }
+                | SelectorModification::PushInterest { .. }
+                | SelectorModification::AttachWakerMap { .. }
+                | SelectorModification::Replace { .. }
         );
 
         // CONCURRENCY: This will never deadlock as queued_modifications is always the innermost lock and we don't call any potentially blocking functions while holding the lock.
@@ -286,7 +318,10 @@ impl Selector {
 #[cfg(all(unix, test))]
 mod tests {
     use super::*;
+    use crate::{HandlerGuardState, InterestGuard, state_as_waker_map};
+    use futures::task::{ArcWake, waker};
     use std::io::Write;
+    use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -316,6 +351,55 @@ mod tests {
         token: Arc<Mutex<Option<Token>>>,
         success_sender: mpsc::Sender<()>,
     }
+
+    #[derive(Debug)]
+    struct DropSignalHandler {
+        dropped: mpsc::Sender<()>,
+    }
+
+    impl Drop for DropSignalHandler {
+        fn drop(&mut self) {
+            self.dropped.send(()).unwrap();
+        }
+    }
+
+    impl InterestHandler for DropSignalHandler {
+        fn push_interest(&mut self, _interest: InterestType) {}
+
+        fn pop_interest(&mut self, _interest: InterestType) -> bool {
+            false
+        }
+
+        fn has_interest(&self, _interest: InterestType) -> bool {
+            false
+        }
+    }
+
+    struct FailingSource;
+
+    impl mio::event::Source for FailingSource {
+        fn register(
+            &mut self,
+            _registry: &mio::Registry,
+            _token: Token,
+            _interests: mio::Interest,
+        ) -> io::Result<()> {
+            Err(io::Error::other("injected registration failure"))
+        }
+
+        fn reregister(
+            &mut self,
+            _registry: &mio::Registry,
+            _token: Token,
+            _interests: mio::Interest,
+        ) -> io::Result<()> {
+            Err(io::Error::other("injected registration failure"))
+        }
+
+        fn deregister(&mut self, _registry: &mio::Registry) -> io::Result<()> {
+            Ok(())
+        }
+    }
     impl InterestHandler for DeadlockingHandler {
         fn push_interest(&mut self, _interest: InterestType) {
             // This would deadlock without a queue
@@ -331,6 +415,16 @@ mod tests {
 
         fn has_interest(&self, interest: InterestType) -> bool {
             interest == InterestType::Readable
+        }
+    }
+
+    struct ChannelWake {
+        sender: mpsc::Sender<()>,
+    }
+
+    impl ArcWake for ChannelWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.sender.send(()).unwrap();
         }
     }
 
@@ -394,6 +488,87 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
 
         selector.shutdown();
+    }
+
+    #[test]
+    fn selector_remove_wakes_idle_poll_and_drops_handler_promptly() {
+        let (_sender, mut receiver) = mio::unix::pipe::new().unwrap();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let selector = Selector::new();
+        let token = selector
+            .add(
+                Box::new(DropSignalHandler {
+                    dropped: dropped_tx,
+                }),
+                &mut receiver,
+                mio::Interest::READABLE,
+            )
+            .unwrap();
+
+        selector.remove(token, Some(&mut receiver)).unwrap();
+
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Remove must wake an idle selector and promptly drop its handler");
+        selector.shutdown();
+    }
+
+    #[test]
+    fn selector_add_failure_balances_queued_handler_promptly() {
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let selector = Selector::new();
+        let mut source = FailingSource;
+
+        let result = selector.add(
+            Box::new(DropSignalHandler {
+                dropped: dropped_tx,
+            }),
+            &mut source,
+            mio::Interest::READABLE,
+        );
+        assert!(result.is_err());
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("failed Add must be balanced by a prompt queued Remove");
+        selector.shutdown();
+    }
+
+    #[test]
+    fn external_handler_and_waker_map_both_receive_interest() {
+        let (mut sender, mut receiver) = mio::unix::pipe::new().unwrap();
+        let (handler_sender, handler_receiver) = mpsc::channel();
+        let (wake_sender, wake_receiver) = mpsc::channel();
+
+        let selector = Selector::new();
+        let guard = InterestGuard::new(
+            &selector,
+            Box::new(TestHandler {
+                success_sender: handler_sender,
+            }),
+            &mut receiver,
+            mio::Interest::READABLE,
+        )
+        .unwrap();
+        let mut state = HandlerGuardState::ExternalHandler(guard);
+        let wake = waker(Arc::new(ChannelWake {
+            sender: wake_sender,
+        }));
+
+        state_as_waker_map(&mut state, &selector, &mut receiver)
+            .unwrap()
+            .add(InterestType::Readable, &wake);
+
+        thread::sleep(Duration::from_millis(10));
+        sender.write_all(&[1]).unwrap();
+
+        handler_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("external handler should receive readiness");
+        wake_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waker map waiter should receive readiness");
+
+        state.remove_all_handlers(&mut receiver).unwrap();
     }
 
     #[test]

@@ -40,9 +40,14 @@ pub fn proc_exit2<M: MemorySize>(
     ctx.data_mut().swap_inner(parent_env.as_mut());
     let mut child_env = std::mem::replace(ctx.data_mut(), *parent_env);
 
-    // Terminate the child process
+    // Parent execution ownership follows the restored environment. The normal
+    // return path is still owned by the original parent TaskWasm; retain the
+    // supplemental switch guard only when a deep-sleep continuation made it
+    // the last authoritative parent owner.
+    ctx.data_mut()
+        .restore_parent_execution_guard(vfork.parent_execution);
     child_env.owned_handles.push(vfork.handle);
-    child_env.process.terminate(code);
+    vfork.child_execution.finish(Ok(code));
 
     let Some(asyncify_info) = vfork.asyncify else {
         // vfork without asyncify only forks the WasiEnv, which we have restored

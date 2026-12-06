@@ -33,9 +33,25 @@ struct WasmMmap {
     size: Pages,
     /// The owned memory definition used by the generated code
     vm_memory_definition: MaybeInstanceOwned<VMMemoryDefinition>,
+    /// True only when the allocation reserves every page the memory can ever
+    /// grow to. Fixed host mappings are invalidated if the linear-memory base
+    /// relocates, so shared remaps must fail closed without this invariant.
+    stable_base: bool,
 }
 
 impl WasmMmap {
+    fn supports_persistent_shared_fixed_remap(&self) -> bool {
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.stable_base
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            false
+        }
+    }
+
     fn get_vm_memory_definition(&self) -> NonNull<VMMemoryDefinition> {
         self.vm_memory_definition.as_ptr()
     }
@@ -152,8 +168,75 @@ impl WasmMmap {
         Ok(())
     }
 
-    /// Copies the memory
-    /// (in this case it performs a copy-on-write to save memory)
+    unsafe fn remap_shared_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        if !self.supports_persistent_shared_fixed_remap() {
+            return Err(MemoryError::UnsupportedOperation {
+                message: "shared fixed remaps require a supported nonmoving static linear memory"
+                    .to_string(),
+            });
+        }
+        let current_len = self.size.bytes().0;
+        if len > current_len || start > current_len - len {
+            return Err(MemoryError::InvalidMemory {
+                reason: "fixed mapping range is outside the current memory".to_string(),
+            });
+        }
+        unsafe {
+            self.alloc
+                .remap_shared_file_fixed(start, len, file, file_offset)
+        }
+        .map_err(MemoryError::Region)
+    }
+
+    unsafe fn remap_private_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        let current_len = self.size.bytes().0;
+        if len > current_len || start > current_len - len {
+            return Err(MemoryError::InvalidMemory {
+                reason: "fixed mapping range is outside the current memory".to_string(),
+            });
+        }
+        unsafe {
+            self.alloc
+                .remap_private_file_fixed(start, len, file, file_offset)
+        }
+        .map_err(MemoryError::Region)
+    }
+
+    unsafe fn remap_private_fixed(&mut self, start: usize, len: usize) -> Result<(), MemoryError> {
+        let current_len = self.size.bytes().0;
+        if len > current_len || start > current_len - len {
+            return Err(MemoryError::InvalidMemory {
+                reason: "fixed mapping range is outside the current memory".to_string(),
+            });
+        }
+        unsafe { self.alloc.remap_private_fixed(start, len) }.map_err(MemoryError::Region)
+    }
+
+    fn msync(&self, start: usize, len: usize, flags: i32) -> Result<(), MemoryError> {
+        let current_len = self.size.bytes().0;
+        if len > current_len || start > current_len - len {
+            return Err(MemoryError::InvalidMemory {
+                reason: "sync range is outside the current memory".to_string(),
+            });
+        }
+        self.alloc
+            .msync(start, len, flags)
+            .map_err(MemoryError::Region)
+    }
+
+    /// Copies the memory.
     pub fn copy(&mut self) -> Result<Self, MemoryError> {
         let mem_length = self.size.bytes().0;
         let mut alloc = self
@@ -170,6 +253,7 @@ impl WasmMmap {
             ))),
             alloc,
             size: self.size,
+            stable_base: self.stable_base,
         })
     }
 }
@@ -361,6 +445,11 @@ impl VMOwnedMemory {
                 },
                 alloc,
                 size: Bytes::from(mem_length).try_into().unwrap(),
+                stable_base: matches!(
+                    style,
+                    MemoryStyle::Static { bound, .. }
+                        if *bound >= memory.maximum.unwrap_or(Pages::max_value())
+                ),
             };
 
             Ok(Self {
@@ -429,6 +518,44 @@ impl LinearMemory for VMOwnedMemory {
     fn reset(&mut self) -> Result<(), MemoryError> {
         self.mmap.reset()?;
         Ok(())
+    }
+
+    fn supports_persistent_shared_fixed_remap(&self) -> bool {
+        self.mmap.supports_persistent_shared_fixed_remap()
+    }
+
+    unsafe fn remap_shared_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.mmap
+                .remap_shared_file_fixed(start, len, file, file_offset)
+        }
+    }
+
+    unsafe fn remap_private_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.mmap
+                .remap_private_file_fixed(start, len, file, file_offset)
+        }
+    }
+
+    unsafe fn remap_private_fixed(&mut self, start: usize, len: usize) -> Result<(), MemoryError> {
+        unsafe { self.mmap.remap_private_fixed(start, len) }
+    }
+
+    fn msync(&self, start: usize, len: usize, flags: i32) -> Result<(), MemoryError> {
+        self.mmap.msync(start, len, flags)
     }
 
     /// Return a `VMMemoryDefinition` for exposing the memory to compiled wasm code.
@@ -586,6 +713,43 @@ impl LinearMemory for VMSharedMemory {
         Ok(())
     }
 
+    fn supports_persistent_shared_fixed_remap(&self) -> bool {
+        let guard = self.mmap.read().unwrap();
+        guard.supports_persistent_shared_fixed_remap()
+    }
+
+    unsafe fn remap_shared_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        let mut guard = self.mmap.write().unwrap();
+        unsafe { guard.remap_shared_file_fixed(start, len, file, file_offset) }
+    }
+
+    unsafe fn remap_private_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        let mut guard = self.mmap.write().unwrap();
+        unsafe { guard.remap_private_file_fixed(start, len, file, file_offset) }
+    }
+
+    unsafe fn remap_private_fixed(&mut self, start: usize, len: usize) -> Result<(), MemoryError> {
+        let mut guard = self.mmap.write().unwrap();
+        unsafe { guard.remap_private_fixed(start, len) }
+    }
+
+    fn msync(&self, start: usize, len: usize, flags: i32) -> Result<(), MemoryError> {
+        let guard = self.mmap.read().unwrap();
+        guard.msync(start, len, flags)
+    }
+
     /// Return a `VMMemoryDefinition` for exposing the memory to compiled wasm code.
     fn vmmemory(&self) -> NonNull<VMMemoryDefinition> {
         let guard = self.mmap.read().unwrap();
@@ -678,6 +842,44 @@ impl LinearMemory for VMMemory {
     fn reset(&mut self) -> Result<(), MemoryError> {
         self.0.reset()?;
         Ok(())
+    }
+
+    fn supports_persistent_shared_fixed_remap(&self) -> bool {
+        self.0.supports_persistent_shared_fixed_remap()
+    }
+
+    unsafe fn remap_shared_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.0
+                .remap_shared_file_fixed(start, len, file, file_offset)
+        }
+    }
+
+    unsafe fn remap_private_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        unsafe {
+            self.0
+                .remap_private_file_fixed(start, len, file, file_offset)
+        }
+    }
+
+    unsafe fn remap_private_fixed(&mut self, start: usize, len: usize) -> Result<(), MemoryError> {
+        unsafe { self.0.remap_private_fixed(start, len) }
+    }
+
+    fn msync(&self, start: usize, len: usize, flags: i32) -> Result<(), MemoryError> {
+        self.0.msync(start, len, flags)
     }
 
     /// Returns the memory style for this memory.
@@ -790,6 +992,43 @@ impl VMMemory {
     }
 }
 
+#[cfg(test)]
+mod shared_remap_style_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_memory_rejects_shared_fixed_remaps_before_host_mutation() {
+        let memory = MemoryType::new(Pages(1), Some(Pages(2)), false);
+        let style = MemoryStyle::Dynamic {
+            offset_guard_size: 0,
+        };
+        let mut vm = VMOwnedMemory::new(&memory, &style).unwrap();
+        assert!(!LinearMemory::supports_persistent_shared_fixed_remap(&vm));
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let error = unsafe { LinearMemory::remap_shared_file_fixed(&mut vm, 0, 4096, &file, 0) }
+            .expect_err("dynamic memory must not accept persistent host remaps");
+        assert!(matches!(error, MemoryError::UnsupportedOperation { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("supported nonmoving static linear memory")
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn fully_reserved_static_memory_reports_persistent_remap_capability() {
+        let memory = MemoryType::new(Pages(1), Some(Pages(2)), false);
+        let style = MemoryStyle::Static {
+            bound: Pages(2),
+            offset_guard_size: 0,
+        };
+        let vm = VMOwnedMemory::new(&memory, &style).unwrap();
+
+        assert!(LinearMemory::supports_persistent_shared_fixed_remap(&vm));
+    }
+}
+
 #[doc(hidden)]
 /// Default implementation to initialize memory with data
 pub unsafe fn initialize_memory_with_data(
@@ -839,6 +1078,78 @@ where
     fn reset(&mut self) -> Result<(), MemoryError> {
         Err(MemoryError::UnsupportedOperation {
             message: "reset() is not supported".to_string(),
+        })
+    }
+
+    /// Whether fixed shared-file remaps will remain valid for the lifetime of
+    /// this memory. Implementations must return false when later growth can
+    /// relocate the linear-memory base or the host cannot install such maps.
+    fn supports_persistent_shared_fixed_remap(&self) -> bool {
+        false
+    }
+
+    /// Replace a page-aligned range inside this memory with a shared,
+    /// read-write file mapping at the same host address.
+    ///
+    /// Higher-level runtimes are responsible for translating guest mmap
+    /// requests, tracking mapping metadata, and preserving shared ranges
+    /// across process fork/copy operations.
+    ///
+    /// # Safety
+    /// No thread may access the replaced range during remapping, no Rust reference may point into
+    /// it. The backing inode must not shrink below its size validated at mapping time; only the
+    /// validated final partial page may extend beyond EOF.
+    unsafe fn remap_shared_file_fixed(
+        &mut self,
+        _start: usize,
+        _len: usize,
+        _file: &std::fs::File,
+        _file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "remap_shared_file_fixed() is not supported".to_string(),
+        })
+    }
+
+    /// Replace a page-aligned range inside this memory with a private,
+    /// copy-on-write file mapping at the same host address.
+    ///
+    /// # Safety
+    /// No thread may access the replaced range during remapping, no Rust reference may point into
+    /// it, and the backing inode must not be truncated or replaced below `file_offset + len` while
+    /// accessible.
+    unsafe fn remap_private_file_fixed(
+        &mut self,
+        _start: usize,
+        _len: usize,
+        _file: &std::fs::File,
+        _file_offset: usize,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "remap_private_file_fixed() is not supported".to_string(),
+        })
+    }
+
+    /// Replace a page-aligned range inside this memory with private,
+    /// zero-filled memory at the same host address.
+    ///
+    /// # Safety
+    /// No thread may access the replaced range during remapping and no Rust reference may point
+    /// into it.
+    unsafe fn remap_private_fixed(
+        &mut self,
+        _start: usize,
+        _len: usize,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "remap_private_fixed() is not supported".to_string(),
+        })
+    }
+
+    /// Synchronize a page-aligned memory range with its backing file.
+    fn msync(&self, _start: usize, _len: usize, _flags: i32) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "msync() is not supported".to_string(),
         })
     }
 

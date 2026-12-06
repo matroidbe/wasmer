@@ -76,10 +76,17 @@ impl CmdWasmer {
             let mut env = config.take().ok_or(SpawnError::UnknownError)?;
 
             // Set the arguments of the environment by replacing the state
-            let mut state = env.state.fork();
             args.insert(0, what.clone());
-            state.args = std::sync::Mutex::new(args);
-            env.state = Arc::new(state);
+            env.state = env
+                .state
+                .fork_with(move |state| {
+                    state.args = std::sync::Mutex::new(args);
+                })
+                .map_err(|errno| {
+                    SpawnError::Other(Box::new(std::io::Error::other(format!(
+                        "could not fork command state during shared-memory transition: {errno}"
+                    ))))
+                })?;
 
             let file_path = if what.starts_with('/') {
                 PathBuf::from(&what)

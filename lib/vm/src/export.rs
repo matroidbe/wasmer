@@ -11,6 +11,7 @@ use std::any::Any;
 use wasmer_types::{FunctionType, TagKind};
 
 /// The value of an export passed from one instance to another.
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "artifact-size", derive(loupe::MemoryUsage))]
 pub enum VMExtern {
     /// A function export value.

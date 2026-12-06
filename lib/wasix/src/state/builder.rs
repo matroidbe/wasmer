@@ -23,7 +23,7 @@ use crate::{
     fs::{WasiFs, WasiFsRoot, WasiInodes},
     os::command::VirtualCommand,
     os::task::control_plane::{ControlPlaneConfig, ControlPlaneError, WasiControlPlane},
-    state::WasiState,
+    state::{PreinitializedMemoryImageHandle, WasiState},
     syscalls::types::{__WASI_STDERR_FILENO, __WASI_STDIN_FILENO, __WASI_STDOUT_FILENO},
 };
 use wasmer_types::ModuleHash;
@@ -79,6 +79,11 @@ pub struct WasiEnvBuilder {
 
     pub(super) module_hash: Option<ModuleHash>,
 
+    /// Exact immutable guest executable aliases. Modules are resolved lazily
+    /// from the runtime's authoritative cache by hash.
+    pub(super) sealed_modules:
+        HashMap<String, (ModuleHash, Option<PreinitializedMemoryImageHandle>)>,
+
     /// List of host commands to map into the WASI instance.
     pub(super) map_commands: HashMap<String, PathBuf>,
     /// Indicates if internal builtin commands should be disabled.
@@ -127,6 +132,7 @@ impl std::fmt::Debug for WasiEnvBuilder {
             .field("builtin_commands_count", &self.builtin_commands.len())
             .field("engine_override_exists", &self.engine.is_some())
             .field("runtime_override_exists", &self.runtime.is_some())
+            .field("sealed_module_count", &self.sealed_modules.len())
             .finish()
     }
 }
@@ -391,6 +397,23 @@ impl WasiEnvBuilder {
     /// then the process will start with a random module hash.
     pub fn set_module_hash(&mut self, hash: ModuleHash) -> &mut Self {
         self.module_hash.replace(hash);
+        self
+    }
+
+    /// Registers an immutable guest executable for this process tree.
+    ///
+    /// Once any path is registered, exact matches are resolved by hash and all
+    /// other executable paths are denied before guest-filesystem lookup.
+    pub fn add_sealed_module(
+        &mut self,
+        guest_path: impl Into<String>,
+        module_hash: ModuleHash,
+        preinitialized_memory_image: Option<PreinitializedMemoryImageHandle>,
+    ) -> &mut Self {
+        self.sealed_modules.insert(
+            guest_path.into(),
+            (module_hash, preinitialized_memory_image),
+        );
         self
     }
 
@@ -1004,6 +1027,10 @@ impl WasiEnvBuilder {
             clock_offset: Default::default(),
             envs: std::sync::Mutex::new(conv_env_vars(self.envs)),
             signals: std::sync::Mutex::new(self.signals.iter().map(|s| (s.sig, s.disp)).collect()),
+            shared_futex_registries: Default::default(),
+            shared_memory_mappings: Default::default(),
+            shared_memory_exec_phase: Default::default(),
+            shared_memory_exec_reservations: Default::default(),
         };
 
         let runtime = self.runtime.unwrap_or_else(|| {
@@ -1046,7 +1073,8 @@ impl WasiEnvBuilder {
         let disable_default_builtins = self.disable_default_builtins;
         let builtin_commands = self.builtin_commands;
 
-        let mut bin_factory = BinFactory::new(runtime.clone());
+        let mut bin_factory =
+            BinFactory::new_with_sealed_modules(runtime.clone(), self.sealed_modules);
         if disable_default_builtins {
             bin_factory.clear_builtin_commands();
         }
@@ -1148,7 +1176,7 @@ impl WasiEnvBuilder {
             .map(|ty| wasmer::Memory::new(store, ty))
             .transpose()
             .map_err(WasiThreadError::MemoryCreateFailed)?;
-        Ok(env.instantiate(module, store, memory, true, call_init, None)?)
+        Ok(env.instantiate(module, store, memory, true, call_init, None, false, None)?)
     }
 }
 

@@ -1,6 +1,6 @@
 //! Provides CLI-specific Wasix components.
 
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use anyhow::Error;
 use futures::future::BoxFuture;
@@ -22,6 +22,64 @@ use wasmer_wasix::{
     },
 };
 use webc::Container;
+
+use oliphaunt_wasix_postmaster_executor::sealed::SealedRuntimeIdentity;
+
+const GENERIC_TOKIO_RUNTIME_POLICY_ID: &str = "wasmer.cli.tokio.default.v1";
+pub(super) const SEALED_POSTMASTER_TOKIO_RUNTIME_POLICY_ID: &str =
+    "oliphaunt.wasix-postmaster.tokio.sealed-postmaster-2-worker.v1";
+const SEALED_POSTMASTER_TOKIO_WORKER_THREADS: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CliTokioRuntimePolicy {
+    Generic,
+    SealedWasixPostmaster(SealedRuntimeIdentity),
+}
+
+impl CliTokioRuntimePolicy {
+    pub(super) const fn select(identity: Option<SealedRuntimeIdentity>) -> Self {
+        match identity {
+            Some(identity) => Self::SealedWasixPostmaster(identity),
+            None => Self::Generic,
+        }
+    }
+
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::Generic => GENERIC_TOKIO_RUNTIME_POLICY_ID,
+            Self::SealedWasixPostmaster(_) => SEALED_POSTMASTER_TOKIO_RUNTIME_POLICY_ID,
+        }
+    }
+
+    pub(super) const fn workload_id(self) -> Option<&'static str> {
+        match self {
+            Self::Generic => None,
+            Self::SealedWasixPostmaster(identity) => Some(identity.workload_id()),
+        }
+    }
+
+    pub(super) const fn configured_worker_threads(self) -> Option<usize> {
+        match self {
+            Self::Generic => None,
+            Self::SealedWasixPostmaster(_) => Some(SEALED_POSTMASTER_TOKIO_WORKER_THREADS),
+        }
+    }
+
+    pub(super) fn build(self) -> io::Result<tokio::runtime::Runtime> {
+        match self {
+            // Keep generic Wasmer behavior byte-for-byte equivalent to the
+            // historical builder: Tokio owns its platform-default worker
+            // selection and environment override semantics.
+            Self::Generic => tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build(),
+            Self::SealedWasixPostmaster(_) => tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(SEALED_POSTMASTER_TOKIO_WORKER_THREADS)
+                .enable_all()
+                .build(),
+        }
+    }
+}
 
 /// Special wasix runtime implementation for the CLI.
 ///
@@ -51,6 +109,10 @@ impl<R: wasmer_wasix::Runtime + Send + Sync> wasmer_wasix::Runtime for Monitorin
 
     fn task_manager(&self) -> &Arc<dyn wasmer_wasix::VirtualTaskManager> {
         self.runtime.task_manager()
+    }
+
+    fn resource_limits(&self) -> wasmer_wasix::ResourceLimits {
+        self.runtime.resource_limits()
     }
 
     fn package_loader(
@@ -262,5 +324,44 @@ impl wasmer_wasix::runtime::package_loader::PackageLoader for MonitoringPackageL
         self.inner
             .load_package_tree(root, resolution, root_is_local_dir)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_postmaster_policy_id_and_worker_configuration_are_stable() {
+        for identity in [
+            SealedRuntimeIdentity::WasixPostmasterInitdb,
+            SealedRuntimeIdentity::WasixPostmasterPostgres,
+        ] {
+            let policy = CliTokioRuntimePolicy::select(Some(identity));
+            assert_eq!(
+                policy.id(),
+                "oliphaunt.wasix-postmaster.tokio.sealed-postmaster-2-worker.v1"
+            );
+            assert_eq!(policy.workload_id(), Some(identity.workload_id()));
+            assert_eq!(policy.configured_worker_threads(), Some(2));
+        }
+    }
+
+    #[test]
+    fn sealed_postmaster_runtime_has_exactly_two_tokio_workers() {
+        let runtime =
+            CliTokioRuntimePolicy::select(Some(SealedRuntimeIdentity::WasixPostmasterPostgres))
+                .build()
+                .unwrap();
+
+        assert_eq!(runtime.metrics().num_workers(), 2);
+    }
+
+    #[test]
+    fn generic_runtime_policy_retains_tokio_default_worker_selection() {
+        let policy = CliTokioRuntimePolicy::select(None);
+        assert_eq!(policy.id(), "wasmer.cli.tokio.default.v1");
+        assert_eq!(policy.workload_id(), None);
+        assert_eq!(policy.configured_worker_threads(), None);
     }
 }

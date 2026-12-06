@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, task::Waker};
 
-use virtual_fs::{AsyncReadExt, DeviceFile, ReadBuf};
+use virtual_fs::{AsyncReadExt, DeviceFile, ReadBuf, VirtualFile};
 
 use super::*;
 use crate::{
@@ -131,6 +131,88 @@ pub(crate) fn fd_read_internal_handler<M: MemorySize>(
     Ok(ret)
 }
 
+fn read_file_iovs_at<M: MemorySize>(
+    memory: &wasmer::MemoryView<'_>,
+    iovs: WasmPtr<__wasi_iovec_t<M>, M>,
+    iovs_len: M::Offset,
+    offset: usize,
+    mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> Result<usize, Errno> {
+    let mut total_read = 0usize;
+    let mut read_offset = offset as u64;
+    let iovs_arr = iovs.slice(memory, iovs_len).map_err(mem_error_to_wasi)?;
+    let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+    for iovs in iovs_arr.iter() {
+        let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
+            .slice(memory, iovs.buf_len)
+            .map_err(mem_error_to_wasi)?
+            .access()
+            .map_err(mem_error_to_wasi)?;
+        if buf.as_ref().is_empty() {
+            continue;
+        }
+        let local_read = match read_at(buf.as_mut(), read_offset) {
+            Ok(s) => s,
+            Err(_) if total_read > 0 => break,
+            Err(err) => return Err(map_io_err(err)),
+        };
+        total_read += local_read;
+        read_offset += local_read as u64;
+        if local_read != buf.len() {
+            break;
+        }
+    }
+
+    Ok(total_read)
+}
+
+fn try_read_file_positioned_shared_blocking<M: MemorySize>(
+    handle: &(dyn VirtualFile + Send + Sync),
+    memory: &wasmer::MemoryView<'_>,
+    iovs: WasmPtr<__wasi_iovec_t<M>, M>,
+    iovs_len: M::Offset,
+    offset: usize,
+) -> Result<Option<usize>, Errno> {
+    if !handle.has_blocking_read_at_shared() {
+        return Ok(None);
+    }
+
+    read_file_iovs_at(memory, iovs, iovs_len, offset, |buf, read_offset| {
+        handle.read_at_blocking_shared(buf, read_offset)
+    })
+    .map(Some)
+}
+
+fn try_read_file_blocking<M: MemorySize>(
+    handle: &mut (dyn VirtualFile + Send + Sync),
+    memory: &wasmer::MemoryView<'_>,
+    iovs: WasmPtr<__wasi_iovec_t<M>, M>,
+    iovs_len: M::Offset,
+    offset: usize,
+    positioned_read: bool,
+) -> Result<Option<usize>, Errno> {
+    if positioned_read {
+        if !handle.has_blocking_read_at() {
+            return Ok(None);
+        }
+        return read_file_iovs_at(memory, iovs, iovs_len, offset, |buf, read_offset| {
+            handle.read_at_blocking(buf, read_offset)
+        })
+        .map(Some);
+    }
+
+    if !handle.has_blocking_seek() || !handle.has_blocking_read() {
+        return Ok(None);
+    }
+    handle
+        .seek_blocking(std::io::SeekFrom::Start(offset as u64))
+        .map_err(map_io_err)?;
+    read_file_iovs_at(memory, iovs, iovs_len, offset, |buf, _| {
+        handle.read_blocking(buf)
+    })
+    .map(Some)
+}
+
 #[allow(clippy::await_holding_lock)]
 pub(crate) fn fd_read_internal<M: MemorySize>(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
@@ -157,8 +239,8 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
         let fd_flags = fd_entry.inner.flags;
 
         let (bytes_read, can_update_cursor) = {
-            let mut guard = inode.write();
-            match guard.deref_mut() {
+            let guard = inode.read();
+            match guard.deref() {
                 Kind::File { handle, .. } => {
                     let Some(handle) = handle else {
                         tracing::warn!("fd_read: file handle is None");
@@ -168,66 +250,126 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
 
                     drop(guard);
 
-                    let res = __asyncify_light(
-                        env,
-                        if fd_flags.contains(Fdflags::NONBLOCK) {
-                            Some(Duration::ZERO)
+                    let positioned_read = !is_stdio;
+                    let blocking_read = if !is_stdio {
+                        if positioned_read {
+                            let handle_guard = match handle.read() {
+                                Ok(a) => a,
+                                Err(_) => return Ok(Err(Errno::Fault)),
+                            };
+                            match try_read_file_positioned_shared_blocking::<M>(
+                                handle_guard.as_ref(),
+                                &memory,
+                                iovs,
+                                iovs_len,
+                                offset,
+                            ) {
+                                Ok(Some(read)) => Some(read),
+                                Ok(None) => {
+                                    drop(handle_guard);
+                                    let mut handle = match handle.write() {
+                                        Ok(a) => a,
+                                        Err(_) => return Ok(Err(Errno::Fault)),
+                                    };
+                                    match try_read_file_blocking::<M>(
+                                        handle.as_mut(),
+                                        &memory,
+                                        iovs,
+                                        iovs_len,
+                                        offset,
+                                        true,
+                                    ) {
+                                        Ok(read) => read,
+                                        Err(err) => return Ok(Err(err)),
+                                    }
+                                }
+                                Err(err) => return Ok(Err(err)),
+                            }
                         } else {
-                            None
-                        },
-                        async move {
                             let mut handle = match handle.write() {
                                 Ok(a) => a,
-                                Err(_) => return Err(Errno::Fault),
+                                Err(_) => return Ok(Err(Errno::Fault)),
                             };
-                            if !is_stdio {
-                                handle
-                                    .seek(std::io::SeekFrom::Start(offset as u64))
-                                    .await
-                                    .map_err(map_io_err)?;
+                            match try_read_file_blocking::<M>(
+                                handle.as_mut(),
+                                &memory,
+                                iovs,
+                                iovs_len,
+                                offset,
+                                false,
+                            ) {
+                                Ok(read) => read,
+                                Err(err) => return Ok(Err(err)),
                             }
+                        }
+                    } else {
+                        None
+                    };
 
-                            let mut total_read = 0usize;
-
-                            let iovs_arr =
-                                iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
-                            let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
-                            for iovs in iovs_arr.iter() {
-                                let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
-                                    .slice(&memory, iovs.buf_len)
-                                    .map_err(mem_error_to_wasi)?
-                                    .access()
-                                    .map_err(mem_error_to_wasi)?;
-                                let r = handle.read(buf.as_mut()).await.map_err(|err| {
-                                    let err = From::<std::io::Error>::from(err);
-                                    match err {
-                                        Errno::Again => {
-                                            if is_stdio {
-                                                Errno::Badf
-                                            } else {
-                                                Errno::Again
-                                            }
-                                        }
-                                        a => a,
-                                    }
-                                });
-                                let local_read = match r {
-                                    Ok(s) => s,
-                                    Err(_) if total_read > 0 => break,
-                                    Err(err) => return Err(err),
+                    let read = if let Some(read) = blocking_read {
+                        read
+                    } else {
+                        let res = __asyncify_light(
+                            env,
+                            if fd_flags.contains(Fdflags::NONBLOCK) {
+                                Some(Duration::ZERO)
+                            } else {
+                                None
+                            },
+                            async move {
+                                let mut handle = match handle.write() {
+                                    Ok(a) => a,
+                                    Err(_) => return Err(Errno::Fault),
                                 };
-                                total_read += local_read;
-                                if local_read != buf.len() {
-                                    break;
+                                if !is_stdio {
+                                    handle
+                                        .seek(std::io::SeekFrom::Start(offset as u64))
+                                        .await
+                                        .map_err(map_io_err)?;
                                 }
-                            }
-                            Ok(total_read)
-                        },
-                    );
-                    let read = wasi_try_ok_ok!(res?.map_err(|err| match err {
-                        Errno::Timedout => Errno::Again,
-                        a => a,
-                    }));
+
+                                let mut total_read = 0usize;
+
+                                let iovs_arr =
+                                    iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
+                                let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+                                for iovs in iovs_arr.iter() {
+                                    let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
+                                        .slice(&memory, iovs.buf_len)
+                                        .map_err(mem_error_to_wasi)?
+                                        .access()
+                                        .map_err(mem_error_to_wasi)?;
+                                    let r = handle.read(buf.as_mut()).await.map_err(|err| {
+                                        let err = From::<std::io::Error>::from(err);
+                                        match err {
+                                            Errno::Again => {
+                                                if is_stdio {
+                                                    Errno::Badf
+                                                } else {
+                                                    Errno::Again
+                                                }
+                                            }
+                                            a => a,
+                                        }
+                                    });
+                                    let local_read = match r {
+                                        Ok(s) => s,
+                                        Err(_) if total_read > 0 => break,
+                                        Err(err) => return Err(err),
+                                    };
+                                    total_read += local_read;
+                                    if local_read != buf.len() {
+                                        break;
+                                    }
+                                }
+                                Ok(total_read)
+                            },
+                        );
+                        wasi_try_ok_ok!(res?.map_err(|err| match err {
+                            Errno::Timedout => Errno::Again,
+                            a => a,
+                        }))
+                    };
                     (read, true)
                 }
                 Kind::Socket { socket } => {

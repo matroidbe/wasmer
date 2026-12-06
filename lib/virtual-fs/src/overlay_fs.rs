@@ -427,6 +427,44 @@ where
         self.permission_error_or_not_found(path)
     }
 
+    fn open_dir(
+        &self,
+        path: &Path,
+    ) -> crate::Result<Box<dyn crate::VirtualDirectory + Send + Sync>> {
+        if ops::is_white_out(path).is_some() {
+            return Err(FsError::EntryNotFound);
+        }
+
+        // Sync the highest-precedence directory that is actually visible.
+        // In particular, do not bypass an unsupported writable upper layer
+        // and report success after syncing an unrelated lower directory.
+        match self.primary.metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return self.primary.open_dir(path),
+            Ok(_) => return Err(FsError::NotAFile),
+            Err(error) if should_continue(error) => {}
+            Err(error) => return Err(error),
+        }
+
+        if ops::has_white_out(&self.primary, path) {
+            return Err(FsError::EntryNotFound);
+        }
+
+        for fs in self.secondaries.filesystems() {
+            match fs.metadata(path) {
+                // A lower-only directory can be copied up after this open. A
+                // handle to the lower inode could then return successful fsync
+                // without making the visible upper-layer mutation durable.
+                // Fail closed until the directory exists in the mutable primary.
+                Ok(metadata) if metadata.is_dir() => return Err(FsError::Unsupported),
+                Ok(_) => return Err(FsError::NotAFile),
+                Err(error) if should_continue(error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(FsError::EntryNotFound)
+    }
+
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
@@ -1174,6 +1212,20 @@ mod tests {
             entries,
             vec![PathBuf::from("/app/wp-content/themes/twentytwentyfour")],
         );
+    }
+
+    #[test]
+    fn lower_only_directory_handle_fails_closed_before_copy_up() {
+        let primary = MemFS::default();
+        let secondary = MemFS::default();
+        ops::create_dir_all(&secondary, "/lower-only").unwrap();
+        let overlay = OverlayFileSystem::new(primary, [secondary]);
+
+        assert!(overlay.metadata(Path::new("/lower-only")).unwrap().is_dir());
+        assert!(matches!(
+            overlay.open_dir(Path::new("/lower-only")),
+            Err(FsError::Unsupported)
+        ));
     }
 
     #[tokio::test]

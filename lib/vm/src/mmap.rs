@@ -264,6 +264,278 @@ impl Mmap {
             .map_err(|e| e.to_string())
     }
 
+    /// Replace a page-aligned range inside this mapping with a shared,
+    /// read-write file mapping at the same host address.
+    ///
+    /// # Safety
+    ///
+    /// No thread may concurrently access the linear memory, and no live Rust reference may point
+    /// into the replaced range while this operation runs. The backing inode must not shrink below
+    /// the size validated by this call while the mapping is accessible; only the validated final
+    /// partial page may extend beyond EOF.
+    #[cfg(not(target_os = "windows"))]
+    pub unsafe fn remap_shared_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+
+        let page_size = region::page::size();
+        if len == 0 {
+            return Err("mapping length must be non-zero".to_string());
+        }
+        if start & (page_size - 1) != 0 {
+            return Err("mapping start must be page-aligned".to_string());
+        }
+        if len & (page_size - 1) != 0 {
+            return Err("mapping length must be page-aligned".to_string());
+        }
+        if file_offset & (page_size - 1) != 0 {
+            return Err("file offset must be page-aligned".to_string());
+        }
+        if len > self.total_size || start > self.total_size - len {
+            return Err("mapping range is outside the reserved memory".to_string());
+        }
+        let file_len: usize = file
+            .metadata()
+            .map_err(|err| err.to_string())?
+            .len()
+            .try_into()
+            .map_err(|_| "backing file length does not fit usize".to_string())?;
+        let available_file_bytes = file_len
+            .checked_sub(file_offset)
+            .ok_or_else(|| "file offset is beyond the backing file".to_string())?;
+        let rounded_available_file_bytes = available_file_bytes
+            .checked_add(page_size - 1)
+            .ok_or_else(|| "rounded file mapping range overflowed".to_string())?
+            & !(page_size - 1);
+        if len > rounded_available_file_bytes {
+            return Err("mapping includes a page wholly beyond the backing file".to_string());
+        }
+        let file_offset = file_offset
+            .try_into()
+            .map_err(|_| "file offset does not fit off_t".to_string())?;
+
+        let fixed_ptr = unsafe { (self.ptr as *mut u8).add(start) };
+        let ptr = unsafe {
+            libc::mmap(
+                fixed_ptr.cast(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                file.as_raw_fd(),
+                file_offset,
+            )
+        };
+        if ptr as isize == -1_isize {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if ptr != fixed_ptr.cast() {
+            return Err("fixed mapping returned an unexpected address".to_string());
+        }
+
+        self.accessible_size = self.accessible_size.max(start + len);
+        Ok(())
+    }
+
+    /// Replace a page-aligned range inside this mapping with a private,
+    /// copy-on-write file mapping at the same host address.
+    ///
+    /// Unlike [`Self::remap_shared_file_fixed`], writes are never propagated
+    /// to the backing file. This is intended for immutable initialization
+    /// images whose clean pages should be shared between independent linear
+    /// memories while preserving normal per-instance write isolation.
+    ///
+    /// # Safety
+    ///
+    /// No thread may concurrently access the linear memory, and no live Rust reference may point
+    /// into the replaced range while this operation runs. The backing inode must not be truncated
+    /// or replaced below `file_offset + len` while the mapping is accessible.
+    #[cfg(not(target_os = "windows"))]
+    pub unsafe fn remap_private_file_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        file: &std::fs::File,
+        file_offset: usize,
+    ) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+
+        let page_size = region::page::size();
+        if len == 0 {
+            return Err("mapping length must be non-zero".to_string());
+        }
+        if start & (page_size - 1) != 0 {
+            return Err("mapping start must be page-aligned".to_string());
+        }
+        if len & (page_size - 1) != 0 {
+            return Err("mapping length must be page-aligned".to_string());
+        }
+        if file_offset & (page_size - 1) != 0 {
+            return Err("file offset must be page-aligned".to_string());
+        }
+        if len > self.total_size || start > self.total_size - len {
+            return Err("mapping range is outside the reserved memory".to_string());
+        }
+        let file_end = file_offset
+            .checked_add(len)
+            .ok_or_else(|| "file mapping range overflowed".to_string())?;
+        let file_len: usize = file
+            .metadata()
+            .map_err(|err| err.to_string())?
+            .len()
+            .try_into()
+            .map_err(|_| "backing file length does not fit usize".to_string())?;
+        if file_end > file_len {
+            return Err("mapping range extends beyond the backing file".to_string());
+        }
+        let file_offset = file_offset
+            .try_into()
+            .map_err(|_| "file offset does not fit off_t".to_string())?;
+
+        let fixed_ptr = unsafe { (self.ptr as *mut u8).add(start) };
+        let ptr = unsafe {
+            libc::mmap(
+                fixed_ptr.cast(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                file.as_raw_fd(),
+                file_offset,
+            )
+        };
+        if ptr as isize == -1_isize {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if ptr != fixed_ptr.cast() {
+            return Err("fixed mapping returned an unexpected address".to_string());
+        }
+
+        self.accessible_size = self.accessible_size.max(start + len);
+        Ok(())
+    }
+
+    /// Replace a page-aligned range inside this mapping with private,
+    /// zero-filled memory at the same host address.
+    ///
+    /// # Safety
+    ///
+    /// No thread may concurrently access the linear memory, and no live Rust reference may point
+    /// into the replaced range while this operation runs.
+    #[cfg(not(target_os = "windows"))]
+    pub unsafe fn remap_private_fixed(&mut self, start: usize, len: usize) -> Result<(), String> {
+        let page_size = region::page::size();
+        if len == 0 {
+            return Err("mapping length must be non-zero".to_string());
+        }
+        if start & (page_size - 1) != 0 {
+            return Err("mapping start must be page-aligned".to_string());
+        }
+        if len & (page_size - 1) != 0 {
+            return Err("mapping length must be page-aligned".to_string());
+        }
+        if len > self.total_size || start > self.total_size - len {
+            return Err("mapping range is outside the reserved memory".to_string());
+        }
+
+        let fixed_ptr = unsafe { (self.ptr as *mut u8).add(start) };
+        let ptr = unsafe {
+            libc::mmap(
+                fixed_ptr.cast(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if ptr as isize == -1_isize {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if ptr != fixed_ptr.cast() {
+            return Err("fixed mapping returned an unexpected address".to_string());
+        }
+
+        self.accessible_size = self.accessible_size.max(start + len);
+        Ok(())
+    }
+
+    /// Synchronize a page-aligned range in this mapping with its backing file.
+    #[cfg(not(target_os = "windows"))]
+    pub fn msync(&self, start: usize, len: usize, flags: i32) -> Result<(), String> {
+        let page_size = region::page::size();
+        if start & (page_size - 1) != 0 {
+            return Err("mapping start must be page-aligned".to_string());
+        }
+        if len & (page_size - 1) != 0 {
+            return Err("mapping length must be page-aligned".to_string());
+        }
+        if len > self.total_size || start > self.total_size - len {
+            return Err("mapping range is outside the reserved memory".to_string());
+        }
+        if len == 0 {
+            return Ok(());
+        }
+
+        let ptr = unsafe { (self.ptr as *mut u8).add(start) };
+        if unsafe { libc::msync(ptr.cast(), len, flags) } != 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Replace a page-aligned range inside this mapping with a shared,
+    /// read-write file mapping at the same host address.
+    ///
+    /// # Safety
+    /// See the non-Windows implementation; this stub performs no remap.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn remap_shared_file_fixed(
+        &mut self,
+        _start: usize,
+        _len: usize,
+        _file: &std::fs::File,
+        _file_offset: usize,
+    ) -> Result<(), String> {
+        Err("fixed shared file remapping is not implemented on Windows".to_string())
+    }
+
+    /// Replace a page-aligned range inside this mapping with a private,
+    /// copy-on-write file mapping at the same host address.
+    ///
+    /// # Safety
+    /// See the non-Windows implementation; this stub performs no remap.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn remap_private_file_fixed(
+        &mut self,
+        _start: usize,
+        _len: usize,
+        _file: &std::fs::File,
+        _file_offset: usize,
+    ) -> Result<(), String> {
+        Err("fixed private file remapping is not implemented on Windows".to_string())
+    }
+
+    /// Replace a page-aligned range inside this mapping with private,
+    /// zero-filled memory at the same host address.
+    ///
+    /// # Safety
+    /// See the non-Windows implementation; this stub performs no remap.
+    #[cfg(target_os = "windows")]
+    pub unsafe fn remap_private_fixed(&mut self, _start: usize, _len: usize) -> Result<(), String> {
+        Err("fixed private memory remapping is not implemented on Windows".to_string())
+    }
+
+    /// Synchronize a page-aligned range in this mapping with its backing file.
+    #[cfg(target_os = "windows")]
+    pub fn msync(&self, _start: usize, _len: usize, _flags: i32) -> Result<(), String> {
+        Err("memory synchronization is not implemented on Windows".to_string())
+    }
+
     /// Make the memory starting at `start` and extending for `len` bytes accessible.
     /// `start` and `len` must be native page-size multiples and describe a range within
     /// `self`'s reserved memory.
@@ -364,9 +636,28 @@ impl Mmap {
 
         let mut new =
             Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private)?;
-        new.as_mut_slice_arbitary(copy_size)
-            .copy_from_slice(self.as_slice_arbitary(copy_size));
+        let src = self.as_slice_arbitary(copy_size);
+        let dst = new.as_mut_slice_arbitary(copy_size);
+        copy_sparse_range(src, dst, 0, copy_size);
         Ok(new)
+    }
+}
+
+fn copy_sparse_range(src: &[u8], dst: &mut [u8], start: usize, end: usize) {
+    let page_size = region::page::size();
+    let mut cursor = start;
+
+    while cursor < end {
+        let next_page = cursor
+            .checked_add(page_size - (cursor % page_size))
+            .unwrap_or(end);
+        let next = next_page.min(end);
+        let src_chunk = &src[cursor..next];
+
+        if src_chunk.iter().any(|byte| *byte != 0) {
+            dst[cursor..next].copy_from_slice(src_chunk);
+        }
+        cursor = next;
     }
 }
 
@@ -403,4 +694,167 @@ impl Drop for Mmap {
 fn _assert() {
     fn _assert_send_sync<T: Send + Sync>() {}
     _assert_send_sync::<Mmap>();
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_file_path(name: &str) -> std::path::PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("wasmer-{name}-{unique}"))
+    }
+
+    #[test]
+    fn remap_shared_file_fixed_replaces_only_requested_pages() {
+        let page_size = region::page::size();
+        let path = temp_file_path("mmap-fixed-shared");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(page_size as u64).unwrap();
+        file.write_all(&vec![0x7a; page_size]).unwrap();
+        file.sync_all().unwrap();
+
+        let mut mmap =
+            Mmap::accessible_reserved(page_size * 2, page_size * 2, None, MmapType::Private)
+                .unwrap();
+        mmap.as_mut_slice()[0] = 0x11;
+        mmap.as_mut_slice()[page_size] = 0x22;
+
+        unsafe { mmap.remap_shared_file_fixed(page_size, page_size, &file, 0) }.unwrap();
+
+        assert_eq!(mmap.as_slice()[0], 0x11);
+        assert_eq!(mmap.as_slice()[page_size], 0x7a);
+
+        mmap.as_mut_slice()[page_size] = 0x42;
+        let r = unsafe {
+            libc::msync(
+                mmap.as_mut_ptr().add(page_size).cast(),
+                page_size,
+                libc::MS_SYNC,
+            )
+        };
+        assert_eq!(r, 0, "msync failed: {}", io::Error::last_os_error());
+
+        let mut got = [0u8; 1];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut got).unwrap();
+        assert_eq!(got[0], 0x42);
+
+        drop(mmap);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn remap_shared_file_fixed_accepts_a_partial_final_file_page() {
+        let page_size = region::page::size();
+        let path = temp_file_path("mmap-fixed-shared-partial-page");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len((page_size - 1) as u64).unwrap();
+        file.write_all(&[0x7a]).unwrap();
+        file.sync_all().unwrap();
+
+        let mut mmap =
+            Mmap::accessible_reserved(page_size, page_size, None, MmapType::Private).unwrap();
+        unsafe { mmap.remap_shared_file_fixed(0, page_size, &file, 0) }.unwrap();
+        assert_eq!(mmap.as_slice()[0], 0x7a);
+        assert_eq!(mmap.as_slice()[page_size - 1], 0);
+
+        let mut oversized =
+            Mmap::accessible_reserved(page_size * 2, page_size * 2, None, MmapType::Private)
+                .unwrap();
+        assert!(
+            unsafe { oversized.remap_shared_file_fixed(0, page_size * 2, &file, 0) }
+                .unwrap_err()
+                .contains("wholly beyond")
+        );
+        assert_eq!(file.metadata().unwrap().len(), (page_size - 1) as u64);
+
+        drop(mmap);
+        drop(oversized);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn remap_private_file_fixed_shares_clean_bytes_but_isolates_writes() {
+        let page_size = region::page::size();
+        let path = temp_file_path("mmap-fixed-private-file");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(page_size as u64).unwrap();
+        file.write_all(&vec![0x7a; page_size]).unwrap();
+        file.sync_all().unwrap();
+
+        let mut first =
+            Mmap::accessible_reserved(page_size, page_size, None, MmapType::Private).unwrap();
+        let mut second =
+            Mmap::accessible_reserved(page_size, page_size, None, MmapType::Private).unwrap();
+        unsafe { first.remap_private_file_fixed(0, page_size, &file, 0) }.unwrap();
+        unsafe { second.remap_private_file_fixed(0, page_size, &file, 0) }.unwrap();
+
+        assert_eq!(first.as_slice()[0], 0x7a);
+        assert_eq!(second.as_slice()[0], 0x7a);
+        first.as_mut_slice()[0] = 0x42;
+        assert_eq!(first.as_slice()[0], 0x42);
+        assert_eq!(second.as_slice()[0], 0x7a);
+
+        let mut got = [0u8; 1];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut got).unwrap();
+        assert_eq!(got[0], 0x7a);
+
+        drop(first);
+        drop(second);
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn copy_preserves_nonzero_and_zero_pages() {
+        let page_size = region::page::size();
+        let mut mmap =
+            Mmap::accessible_reserved(page_size * 3, page_size * 3, None, MmapType::Private)
+                .unwrap();
+
+        mmap.as_mut_slice_arbitary(page_size * 3)[..page_size].fill(0x11);
+        mmap.as_mut_slice_arbitary(page_size * 3)[page_size * 2..page_size * 3].fill(0x33);
+
+        let copied = mmap.copy(Some(page_size * 3)).unwrap();
+
+        assert!(
+            copied.as_slice_arbitary(page_size)[..page_size]
+                .iter()
+                .all(|byte| *byte == 0x11)
+        );
+        assert!(
+            copied.as_slice_arbitary(page_size * 2)[page_size..page_size * 2]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        assert!(
+            copied.as_slice_arbitary(page_size * 3)[page_size * 2..page_size * 3]
+                .iter()
+                .all(|byte| *byte == 0x33)
+        );
+    }
 }

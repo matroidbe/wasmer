@@ -28,12 +28,13 @@ pub fn sock_send<M: MemorySize>(
     WasiEnv::do_pending_operations(&mut ctx)?;
 
     let env = ctx.data();
-    let fd_entry = wasi_try_ok!(env.state.fs.get_fd(fd));
+    let fd_entry = wasi_try_ok!({ env.state.fs.get_fd(fd) });
     let enable_journal = env.enable_journal;
-    let guard = fd_entry.inode.read();
-    // Some guests route socket-like wakeups through pipe-backed fds.
-    let use_write = matches!(guard.deref(), Kind::DuplexPipe { .. } | Kind::PipeTx { .. });
-    drop(guard);
+    let use_write = {
+        let guard = fd_entry.inode.read();
+        // Some guests route socket-like wakeups through pipe-backed fds.
+        matches!(guard.deref(), Kind::DuplexPipe { .. } | Kind::PipeTx { .. })
+    };
 
     let bytes_written = if use_write {
         let offset = { fd_entry.inner.offset.load(Ordering::Acquire) as usize };
@@ -108,16 +109,20 @@ pub(crate) fn sock_send_internal<M: MemorySize>(
 
             match si_data {
                 FdWriteSource::Iovs { iovs, iovs_len } => {
-                    let iovs_arr = iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
-                    let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+                    let iovs_arr = {
+                        let iovs_arr = iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
+                        iovs_arr.access().map_err(mem_error_to_wasi)
+                    }?;
 
                     let mut sent = 0usize;
                     for iovs in iovs_arr.iter() {
-                        let buf = WasmPtr::<u8, M>::new(iovs.buf)
-                            .slice(&memory, iovs.buf_len)
-                            .map_err(mem_error_to_wasi)?
-                            .access()
-                            .map_err(mem_error_to_wasi)?;
+                        let buf = {
+                            WasmPtr::<u8, M>::new(iovs.buf)
+                                .slice(&memory, iovs.buf_len)
+                                .map_err(mem_error_to_wasi)?
+                                .access()
+                                .map_err(mem_error_to_wasi)
+                        }?;
                         let local_sent = match socket
                             .send(
                                 env.tasks().deref(),

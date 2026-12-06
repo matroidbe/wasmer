@@ -40,9 +40,12 @@ pub(crate) fn thread_sleep_internal<M: MemorySize + 'static>(
     if duration > 0 {
         let duration = Duration::from_nanos(duration);
         let tasks = env.tasks().clone();
-        let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
+        if let Err(err) = __asyncify(&mut ctx, None, async move {
             tasks.sleep_now(duration).await;
-        })?;
+            Ok(())
+        })? {
+            return Ok(err);
+        }
     }
     Ok(Errno::Success)
 }

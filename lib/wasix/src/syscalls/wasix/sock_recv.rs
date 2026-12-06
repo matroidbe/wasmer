@@ -29,11 +29,12 @@ pub fn sock_recv<M: MemorySize>(
     WasiEnv::do_pending_operations(&mut ctx)?;
 
     let env = ctx.data();
-    let fd_entry = wasi_try_ok!(env.state.fs.get_fd(sock));
-    let guard = fd_entry.inode.read();
-    // Some guests route socket-like wakeups through pipe-backed fds.
-    let use_read = matches!(guard.deref(), Kind::DuplexPipe { .. } | Kind::PipeRx { .. });
-    drop(guard);
+    let fd_entry = wasi_try_ok!({ env.state.fs.get_fd(sock) });
+    let use_read = {
+        let guard = fd_entry.inode.read();
+        // Some guests route socket-like wakeups through pipe-backed fds.
+        matches!(guard.deref(), Kind::DuplexPipe { .. } | Kind::PipeRx { .. })
+    };
     if use_read {
         fd_read(ctx, sock, ri_data, ri_data_len, ro_data_len)
     } else {
@@ -116,23 +117,28 @@ pub(super) fn sock_recv_internal<M: MemorySize>(
 
     let peek = (ri_flags & __WASI_SOCK_RECV_INPUT_PEEK) != 0;
     let nonblocking_flag = (ri_flags & __WASI_SOCK_RECV_INPUT_DONT_WAIT) != 0;
+
     let data = wasi_try_ok_ok!(__sock_asyncify(
         env,
         sock,
         Rights::SOCK_RECV,
         |socket, fd| async move {
-            let iovs_arr = ri_data
-                .slice(&memory, ri_data_len)
-                .map_err(mem_error_to_wasi)?;
-            let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+            let iovs_arr = {
+                let iovs_arr = ri_data
+                    .slice(&memory, ri_data_len)
+                    .map_err(mem_error_to_wasi)?;
+                iovs_arr.access().map_err(mem_error_to_wasi)
+            }?;
 
             let mut total_read = 0;
             for iovs in iovs_arr.iter() {
-                let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
-                    .slice(&memory, iovs.buf_len)
-                    .map_err(mem_error_to_wasi)?
-                    .access()
-                    .map_err(mem_error_to_wasi)?;
+                let mut buf = {
+                    WasmPtr::<u8, M>::new(iovs.buf)
+                        .slice(&memory, iovs.buf_len)
+                        .map_err(mem_error_to_wasi)?
+                        .access()
+                        .map_err(mem_error_to_wasi)
+                }?;
 
                 let nonblocking = nonblocking_flag || fd.inner.flags.contains(Fdflags::NONBLOCK);
                 let timeout = socket

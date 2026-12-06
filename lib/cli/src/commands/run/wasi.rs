@@ -23,8 +23,8 @@ use wasmer_types::ModuleHash;
 #[cfg(feature = "journal")]
 use wasmer_wasix::journal::{LogFileJournal, SnapshotTrigger};
 use wasmer_wasix::{
-    PluggableRuntime, RewindState, Runtime, WasiEnv, WasiEnvBuilder, WasiError, WasiFunctionEnv,
-    WasiVersion,
+    PluggableRuntime, ResourceLimits, RewindState, Runtime, WasiEnv, WasiEnvBuilder, WasiError,
+    WasiFunctionEnv, WasiVersion,
     bin_factory::BinaryPackage,
     capabilities::Capabilities,
     get_wasi_versions,
@@ -580,12 +580,25 @@ impl Wasi {
         rt_or_handle: I,
         preferred_webc_version: webc::Version,
         compiler_debug_dir_used: bool,
+        resource_limits: ResourceLimits,
+        sealed_module_cache: Option<Arc<dyn ModuleCache + Send + Sync>>,
     ) -> Result<impl Runtime + Send + Sync + use<I>>
     where
         I: Into<RuntimeOrHandle>,
     {
         let tokio_task_manager = Arc::new(TokioTaskManager::new(rt_or_handle.into()));
         let mut rt = PluggableRuntime::new(tokio_task_manager.clone());
+        rt.set_resource_limits(resource_limits);
+        if let Some(module_cache) = sealed_module_cache {
+            // This authoritative cache is the sealed carrier's exact immutable
+            // closure. It is installed before any runtime consumers are built.
+            rt.set_module_cache(module_cache);
+        } else if !self.disable_cache && !compiler_debug_dir_used {
+            let cache_dir = env.cache_dir().join("compiled");
+            let module_cache = wasmer_wasix::runtime::module_cache::in_memory()
+                .with_fallback(FileSystemCache::new(cache_dir, tokio_task_manager));
+            rt.set_module_cache(module_cache);
+        }
 
         let has_networking = self.networking.is_some()
             || capabilities::get_cached_capability(pkg_cache_path)
@@ -642,13 +655,6 @@ impl Wasi {
             .context("Unable to prepare the package loader")?;
 
         let registry = self.prepare_source(env, client, preferred_webc_version)?;
-
-        if !self.disable_cache && !compiler_debug_dir_used {
-            let cache_dir = env.cache_dir().join("compiled");
-            let module_cache = wasmer_wasix::runtime::module_cache::in_memory()
-                .with_fallback(FileSystemCache::new(cache_dir, tokio_task_manager));
-            rt.set_module_cache(module_cache);
-        }
 
         rt.set_package_loader(package_loader)
             .set_source(registry)

@@ -1,6 +1,6 @@
 //! WebC container support for running WASI modules
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Error};
 use tracing::Instrument;
@@ -9,18 +9,123 @@ use wasmer::{Engine, Module};
 use wasmer_types::ModuleHash;
 use webc::metadata::{Command, annotations::Wasi};
 
+#[cfg(feature = "journal")]
+use crate::journal::{DynJournal, DynReadableJournal, SnapshotTrigger};
+#[cfg(all(feature = "ctrlc", any(unix, windows)))]
+use crate::os::task::HostLifecycleSupervisor;
 use crate::{
     Runtime, WasiEnvBuilder, WasiError, WasiRuntimeError,
     bin_factory::BinaryPackage,
     capabilities::Capabilities,
-    journal::{DynJournal, DynReadableJournal, SnapshotTrigger},
+    os::task::{TaskJoinHandle, terminate_and_reap_abandoned_task},
     runners::{MappedDirectory, MountedDirectory, wasi_common::CommonWasiOptions},
     runtime::task_manager::VirtualTaskManagerExt,
+    state::{PreinitializedMemoryImageHandle, PreinitializedMemoryImageMode},
 };
+use wasmer_wasix_types::wasi::{ExitCode, Signal};
 
 use super::wasi_common::{
     ExistingMountConflictBehavior, MAPPED_CURRENT_DIR_DEFAULT_PATH, MappedCommand,
 };
+
+/// Owns a spawned root until its authoritative completion has been observed.
+///
+/// The admitted watcher future can still be canceled or panic after guest
+/// spawn. A plain `TaskJoinHandle` drop does not terminate anything, so this
+/// guard transfers every abnormal path to an independent, non-Tokio reaper.
+struct RootTaskLifecycleGuard {
+    task: Option<TaskJoinHandle>,
+}
+
+impl RootTaskLifecycleGuard {
+    fn new(task: TaskJoinHandle) -> Self {
+        Self { task: Some(task) }
+    }
+
+    fn task(&self) -> &TaskJoinHandle {
+        self.task
+            .as_ref()
+            .expect("armed root lifecycle guard has no task")
+    }
+
+    async fn wait_finished(mut self) -> Result<ExitCode, Arc<WasiRuntimeError>> {
+        let result = self
+            .task
+            .as_mut()
+            .expect("armed root lifecycle guard has no task")
+            .wait_finished()
+            .await;
+        // Authoritative terminal status was observed; disarm the hot path so
+        // normal completion never creates a reaper thread.
+        self.task.take();
+        result
+    }
+
+    async fn terminate_and_reap(mut self, bind_error: Error) -> Error {
+        let result = terminate_root_after_lifecycle_bind_failure(
+            self.task
+                .as_mut()
+                .expect("armed root lifecycle guard has no task"),
+            bind_error,
+        )
+        .await;
+        self.task.take();
+        result
+    }
+}
+
+impl Drop for RootTaskLifecycleGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            terminate_and_reap_abandoned_task(task, "wasmer-root-reaper", "root task", None, None);
+        }
+    }
+}
+
+async fn terminate_root_after_lifecycle_bind_failure(
+    task: &mut TaskJoinHandle,
+    bind_error: Error,
+) -> Error {
+    let signal_error = task.send_signal(Signal::Sigkill).err();
+    let completion = task.wait_finished().await;
+    let cleanup = match (signal_error, completion) {
+        (None, Ok(code)) => format!(
+            "root task terminated and reaped with exit code {}",
+            code.raw()
+        ),
+        (None, Err(error)) => format!("root task terminated and reaped with error: {error}"),
+        (Some(signal_error), Ok(code)) => format!(
+            "root task finished and was reaped with exit code {} after SIGKILL delivery failed: {signal_error}",
+            code.raw()
+        ),
+        (Some(signal_error), Err(error)) => format!(
+            "root task finished and was reaped with error {error} after SIGKILL delivery failed: {signal_error}"
+        ),
+    };
+    bind_error.context(cleanup)
+}
+
+/// Spawn, optionally bind, and join one root inside a single admitted future.
+///
+/// Keeping `spawn_root` inside this async function is deliberate: constructing
+/// the future has no guest-side effects. A task manager that rejects (or
+/// panics during) `spawn_and_block_on` admission drops this future without
+/// creating a root that has no waiter.
+async fn spawn_and_wait_for_root<Spawn, Bind>(
+    spawn_root: Spawn,
+    bind_root: Bind,
+) -> Result<Result<ExitCode, Arc<WasiRuntimeError>>, Error>
+where
+    Spawn: FnOnce() -> Result<TaskJoinHandle, Error>,
+    Bind: FnOnce(&TaskJoinHandle) -> Result<(), Error>,
+{
+    let task_handle = spawn_root()?;
+    let root = RootTaskLifecycleGuard::new(task_handle);
+    if let Err(bind_error) = bind_root(root.task()) {
+        return Err(root.terminate_and_reap(bind_error).await);
+    }
+    Ok(root.wait_finished().await)
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct WasiRunner {
@@ -28,6 +133,10 @@ pub struct WasiRunner {
     stdin: Option<ArcBoxFile>,
     stdout: Option<ArcBoxFile>,
     stderr: Option<ArcBoxFile>,
+    sealed_modules: HashMap<String, (ModuleHash, Option<PreinitializedMemoryImageHandle>)>,
+    preinitialized_memory_image: Option<PreinitializedMemoryImageMode>,
+    #[cfg(all(feature = "ctrlc", any(unix, windows)))]
+    host_lifecycle_supervisor: Option<Arc<HostLifecycleSupervisor>>,
 }
 
 pub enum PackageOrHash<'a> {
@@ -181,6 +290,48 @@ impl WasiRunner {
 
     pub fn with_capabilities(&mut self, capabilities: Capabilities) -> &mut Self {
         self.wasi.capabilities = capabilities;
+        self
+    }
+
+    /// Registers an immutable guest executable for every process spawned by
+    /// this runner. A non-empty registry closes executable lookup: paths not
+    /// present in it are denied before consulting the guest filesystem.
+    pub fn with_sealed_module(
+        &mut self,
+        guest_path: impl Into<String>,
+        module_hash: ModuleHash,
+        preinitialized_memory_image: Option<PreinitializedMemoryImageHandle>,
+    ) -> &mut Self {
+        self.sealed_modules.insert(
+            guest_path.into(),
+            (module_hash, preinitialized_memory_image),
+        );
+        self
+    }
+
+    /// Applies or captures a preinitialized memory image for only the initial
+    /// module executed by this runner. Exec aliases carry their own sealed
+    /// image through the immutable executable registry.
+    pub fn with_preinitialized_memory_image(
+        &mut self,
+        image: PreinitializedMemoryImageMode,
+    ) -> &mut Self {
+        self.preinitialized_memory_image = Some(image);
+        self
+    }
+
+    /// Routes this runner's single root task through an already-installed,
+    /// process-scoped host lifecycle supervisor.
+    ///
+    /// `WasiRunner` never installs host signal dispositions itself. Embedders
+    /// therefore retain host policy by default, while a process owner such as
+    /// the CLI can opt in before any guest is scheduled.
+    #[cfg(all(feature = "ctrlc", any(unix, windows)))]
+    pub fn with_host_lifecycle_supervisor(
+        &mut self,
+        supervisor: Arc<HostLifecycleSupervisor>,
+    ) -> &mut Self {
+        self.host_lifecycle_supervisor = Some(supervisor);
         self
     }
 
@@ -372,9 +523,8 @@ impl WasiRunner {
             None,
         )?;
 
-        #[cfg(feature = "ctrlc")]
-        {
-            builder = builder.attach_ctrl_c();
+        for (guest_path, (module_hash, image)) in &runner.sealed_modules {
+            builder.add_sealed_module(guest_path.clone(), *module_hash, image.clone());
         }
 
         #[cfg(feature = "journal")]
@@ -412,15 +562,50 @@ impl WasiRunner {
         let env = builder.build()?;
         let runtime = env.runtime.clone();
         let tasks = runtime.task_manager().clone();
+        let root_process = env.process.clone();
+        let control_plane = env.control_plane.clone();
 
-        let mut task_handle =
-            crate::bin_factory::spawn_exec_module(module, env, &runtime).context("Spawn failed")?;
+        #[cfg(all(feature = "ctrlc", any(unix, windows)))]
+        let host_lifecycle_supervisor = runner.host_lifecycle_supervisor.clone();
+        let root_task = async move {
+            let result = spawn_and_wait_for_root(
+                move || {
+                    crate::bin_factory::spawn_exec_module_with_preinitialized_memory_image(
+                        module,
+                        env,
+                        &runtime,
+                        runner.preinitialized_memory_image,
+                    )
+                    .context("Spawn failed")
+                },
+                move |task_handle| {
+                    #[cfg(not(all(feature = "ctrlc", any(unix, windows))))]
+                    let _ = task_handle;
 
-        #[cfg(feature = "ctrlc")]
-        task_handle.install_ctrlc_handler();
-        let task_handle = async move { task_handle.wait_finished().await }.in_current_span();
+                    #[cfg(all(feature = "ctrlc", any(unix, windows)))]
+                    if let Some(supervisor) = &host_lifecycle_supervisor
+                        && let Err(error) = supervisor.bind_task(task_handle)
+                    {
+                        return Err(Error::new(error).context(
+                            "Unable to bind the root task to host lifecycle supervision",
+                        ));
+                    }
 
-        let result = tasks.spawn_and_block_on(task_handle)?;
+                    Ok(())
+                },
+            )
+            .await?;
+            control_plane
+                .wait_for_process_tree_quiescence(&root_process)
+                .await;
+            Ok::<_, Error>(result)
+        }
+        .in_current_span();
+
+        // Spawn, binding, fail-closed cleanup, and the normal join all run
+        // inside the same admitted future. No guest effect precedes watcher
+        // admission, and bind failure never needs a second admission.
+        let result = tasks.spawn_and_block_on(root_task)??;
         let exit_code = result
             .map_err(|err| {
                 // We do our best to recover the error
@@ -515,6 +700,8 @@ impl WasiRunner {
         let command_name = command_name.to_string();
         let tasks = runtime.task_manager().clone();
         let pkg = pkg.clone();
+        #[cfg(all(feature = "ctrlc", any(unix, windows)))]
+        let host_lifecycle_supervisor = self.host_lifecycle_supervisor.clone();
 
         // Wrapping the call to `spawn_and_block_on` in a call to `spawn_await` could help to prevent deadlocks
         // because then blocking in here won't block the tokio runtime
@@ -522,16 +709,21 @@ impl WasiRunner {
         // See run_wasm above for a possible fix
         let exit_code = tasks.spawn_and_block_on(
             async move {
-                let mut task_handle =
-                    crate::bin_factory::spawn_exec(pkg, &command_name, env, &runtime)
-                        .await
-                        .context("Spawn failed")?;
+                let task_handle = crate::bin_factory::spawn_exec(pkg, &command_name, env, &runtime)
+                    .await
+                    .context("Spawn failed")?;
+                let root = RootTaskLifecycleGuard::new(task_handle);
 
-                #[cfg(feature = "ctrlc")]
-                task_handle.install_ctrlc_handler();
+                #[cfg(all(feature = "ctrlc", any(unix, windows)))]
+                if let Some(supervisor) = &host_lifecycle_supervisor
+                    && let Err(error) = supervisor.bind_task(root.task())
+                {
+                    let bind_error = Error::new(error)
+                        .context("Unable to bind the root task to host lifecycle supervision");
+                    return Err(root.terminate_and_reap(bind_error).await);
+                }
 
-                task_handle
-                    .wait_finished()
+                root.wait_finished()
                     .await
                     .map_err(|err| {
                         // We do our best to recover the error
@@ -594,6 +786,9 @@ fn wasi_runtime_error_to_owned(err: &WasiRuntimeError) -> WasiRuntimeError {
         WasiRuntimeError::Wasi(WasiError::DlSymbolResolutionFailed(symbol)) => {
             WasiRuntimeError::Wasi(WasiError::DlSymbolResolutionFailed(symbol.clone()))
         }
+        WasiRuntimeError::Wasi(WasiError::StoreSnapshot(err)) => {
+            WasiRuntimeError::Wasi(WasiError::StoreSnapshot(err.clone()))
+        }
         WasiRuntimeError::ControlPlane(a) => WasiRuntimeError::ControlPlane(a.clone()),
         WasiRuntimeError::Runtime(a) => WasiRuntimeError::Runtime(a.clone()),
         WasiRuntimeError::Thread(a) => WasiRuntimeError::Thread(a.clone()),
@@ -601,9 +796,179 @@ fn wasi_runtime_error_to_owned(err: &WasiRuntimeError) -> WasiRuntimeError {
     }
 }
 
+#[cfg(all(test, feature = "ctrlc", any(unix, windows)))]
+mod host_lifecycle_tests {
+    use std::{
+        future::Future,
+        sync::{Arc, mpsc},
+        task::{Context as TaskContext, Poll},
+        time::Duration,
+    };
+
+    use wasmer::FromToNativeWasmType;
+
+    use super::*;
+    use crate::os::task::{
+        OwnedTaskStatus, TaskStatus,
+        signal::{SignalDeliveryError, SignalHandlerAbi},
+    };
+
+    #[derive(Debug)]
+    struct FinishingSignalHandler {
+        sender: mpsc::Sender<u8>,
+    }
+
+    impl SignalHandlerAbi for FinishingSignalHandler {
+        fn signal(&self, signal: u8) -> Result<(), SignalDeliveryError> {
+            self.sender.send(signal).map_err(|_| SignalDeliveryError)
+        }
+    }
+
+    fn finishing_root() -> (Arc<OwnedTaskStatus>, mpsc::Receiver<u8>, TaskJoinHandle) {
+        let (sender, receiver) = mpsc::channel();
+        let mut owned = OwnedTaskStatus::default();
+        owned.set_signal_handler(Arc::new(FinishingSignalHandler { sender }));
+        let owned = Arc::new(owned);
+        let task = owned.handle();
+        (owned, receiver, task)
+    }
+
+    fn finish_root_after_kill(
+        owned: Arc<OwnedTaskStatus>,
+        receiver: mpsc::Receiver<u8>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+                Signal::Sigkill.to_native() as u8
+            );
+            owned.set_finished(Ok(0u16.into()));
+        })
+    }
+
+    #[test]
+    fn wasi_runner_never_owns_host_lifecycle_by_default() {
+        assert!(WasiRunner::new().host_lifecycle_supervisor.is_none());
+    }
+
+    #[test]
+    fn lifecycle_bind_failure_kills_and_reaps_spawned_root() {
+        let (owned, receiver, mut task) = finishing_root();
+        let finisher = finish_root_after_kill(owned.clone(), receiver);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime.block_on(terminate_root_after_lifecycle_bind_failure(
+            &mut task,
+            anyhow::anyhow!("synthetic bind failure"),
+        ));
+
+        finisher.join().unwrap();
+        assert!(matches!(owned.status(), TaskStatus::Finished(_)));
+        assert!(error.to_string().contains("terminated and reaped"));
+        assert!(format!("{error:#}").contains("synthetic bind failure"));
+    }
+
+    #[test]
+    fn bind_panic_terminates_and_reaps_spawned_root() {
+        let (owned, receiver, task) = finishing_root();
+        let finisher = finish_root_after_kill(owned.clone(), receiver);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            virtual_mio::block_on(spawn_and_wait_for_root(
+                move || Ok(task),
+                |_| -> Result<(), Error> { panic!("synthetic bind panic") },
+            ))
+        }));
+
+        assert!(result.is_err());
+        finisher.join().unwrap();
+        assert!(matches!(owned.status(), TaskStatus::Finished(_)));
+    }
+
+    #[test]
+    fn dropping_admitted_watcher_terminates_and_reaps_spawned_root() {
+        let (owned, receiver, task) = finishing_root();
+        let finisher = finish_root_after_kill(owned.clone(), receiver);
+        let mut watcher = Box::pin(spawn_and_wait_for_root(move || Ok(task), |_| Ok(())));
+        let waker = futures::task::noop_waker();
+        let mut context = TaskContext::from_waker(&waker);
+        assert!(matches!(watcher.as_mut().poll(&mut context), Poll::Pending));
+
+        drop(watcher);
+        finisher.join().unwrap();
+        assert!(matches!(owned.status(), TaskStatus::Finished(_)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct RejectingSharedTaskManager;
+
+    impl crate::runtime::task_manager::VirtualTaskManager for RejectingSharedTaskManager {
+        fn sleep_now(
+            &self,
+            _time: std::time::Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync + 'static>>
+        {
+            Box::pin(async {})
+        }
+
+        fn task_shared(
+            &self,
+            _task: Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send + 'static>,
+        ) -> Result<(), crate::WasiThreadError> {
+            Err(crate::WasiThreadError::Unsupported)
+        }
+
+        fn task_wasm(
+            &self,
+            _task: crate::runtime::task_manager::TaskWasm,
+        ) -> Result<(), crate::WasiThreadError> {
+            unreachable!("root spawn must not reach task_wasm before shared-task admission")
+        }
+
+        fn task_dedicated(
+            &self,
+            _task: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<(), crate::WasiThreadError> {
+            unreachable!("root admission does not use a dedicated task")
+        }
+
+        fn thread_parallelism(&self) -> Result<usize, crate::WasiThreadError> {
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn direct_root_spawn_has_no_effect_before_watcher_admission() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let spawned = Arc::new(AtomicBool::new(false));
+        let spawn_observer = spawned.clone();
+        let root_task = spawn_and_wait_for_root(
+            move || {
+                spawn_observer.store(true, Ordering::SeqCst);
+                Err(anyhow::anyhow!("root spawn should not be polled"))
+            },
+            |_| Ok(()),
+        );
+        assert!(!spawned.load(Ordering::SeqCst));
+
+        // VirtualTaskManagerExt currently panics on a rejected task_shared
+        // admission. The admitted future must be dropped unpolled in that
+        // path, so its root-spawn closure must remain untouched.
+        let manager = Arc::new(RejectingSharedTaskManager);
+        let admission = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = manager.spawn_and_block_on(root_task);
+        }));
+        assert!(admission.is_err());
+        assert!(!spawned.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn send_and_sync() {

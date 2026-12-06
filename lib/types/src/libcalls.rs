@@ -109,6 +109,18 @@ pub enum LibCall {
     /// when the `enable_probestack` setting is true.
     Probestack,
 
+    /// Host compiler-emitted bzero.
+    HostBzero,
+
+    /// Host compiler-emitted memset.
+    HostMemset,
+
+    /// Host compiler-emitted memcpy.
+    HostMemcpy,
+
+    /// Host compiler-emitted memmove.
+    HostMemmove,
+
     /// memory.atomic.wait32 for local memories
     Memory32AtomicWait32,
 
@@ -188,6 +200,10 @@ impl LibCall {
             Self::Probestack => "_wasmer_vm_probestack",
             #[cfg(not(target_vendor = "apple"))]
             Self::Probestack => "wasmer_vm_probestack",
+            Self::HostBzero => "wasmer_vm_host_bzero",
+            Self::HostMemset => "wasmer_vm_host_memset",
+            Self::HostMemcpy => "wasmer_vm_host_memcpy",
+            Self::HostMemmove => "wasmer_vm_host_memmove",
             Self::Memory32AtomicWait32 => "wasmer_vm_memory32_atomic_wait32",
             Self::ImportedMemory32AtomicWait32 => "wasmer_vm_imported_memory32_atomic_wait32",
             Self::Memory32AtomicWait64 => "wasmer_vm_memory32_atomic_wait64",

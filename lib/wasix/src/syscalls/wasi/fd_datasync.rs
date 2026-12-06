@@ -16,9 +16,11 @@ pub fn fd_datasync(mut ctx: FunctionEnvMut<'_, WasiEnv>, fd: WasiFd) -> Result<E
     if !fd_entry.inner.rights.contains(Rights::FD_DATASYNC) {
         return Ok(Errno::Access);
     }
+    if let Some(()) = wasi_try_ok!(state.fs.sync_blocking(fd, false)) {
+        return Ok(Errno::Success);
+    }
 
-    #[allow(clippy::await_holding_lock)]
     Ok(wasi_try_ok!(__asyncify(&mut ctx, None, async move {
-        state.fs.flush(fd).await.map(|_| Errno::Success)
+        state.fs.sync(fd, false).await.map(|_| Errno::Success)
     })?))
 }

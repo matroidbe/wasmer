@@ -544,9 +544,14 @@ impl VMOffsets {
         4
     }
 
+    /// The offset of the `anyfuncs` field.
+    pub const fn vmtable_definition_anyfuncs(&self) -> u8 {
+        2 * self.pointer_size
+    }
+
     /// Return the size of `VMTableDefinition`.
     pub const fn size_of_vmtable_definition(&self) -> u8 {
-        2 * self.pointer_size
+        3 * self.pointer_size
     }
 }
 
@@ -812,6 +817,12 @@ impl VMOffsets {
     /// Remember updating precompute upon changes
     pub fn vmctx_vmtable_definition_current_elements(&self, index: LocalTableIndex) -> u32 {
         self.vmctx_vmtable_definition(index) + u32::from(self.vmtable_definition_current_elements())
+    }
+
+    /// Return the offset to the `anyfuncs` field in `VMTableDefinition` index `index`.
+    /// Remember updating precompute upon changes
+    pub fn vmctx_vmtable_definition_anyfuncs(&self, index: LocalTableIndex) -> u32 {
+        self.vmctx_vmtable_definition(index) + u32::from(self.vmtable_definition_anyfuncs())
     }
 
     /// Return the offset to the inline `VMCallerCheckedAnyfunc` array for a local fixed

@@ -74,18 +74,32 @@ pub(crate) struct Instance {
     tags: BoxedSlice<TagIndex, InternalStoreHandle<VMTag>>,
 
     /// Pointers to functions in executable memory.
-    functions: BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>,
+    ///
+    /// These pointers are immutable after the artifact is linked, so every
+    /// instance of the same module shares the typed pointer table.
+    functions: Arc<BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>>,
 
     /// Pointers to function call trampolines in executable memory.
-    function_call_trampolines: BoxedSlice<SignatureIndex, VMTrampoline>,
+    function_call_trampolines: Arc<BoxedSlice<SignatureIndex, VMTrampoline>>,
 
     /// Passive elements in this instantiation. As `elem.drop`s happen, these
     /// entries get removed.
     passive_elements: RefCell<HashMap<ElemIndex, Box<[Option<VMFuncRef>]>>>,
 
-    /// Passive data segments from our module. As `data.drop`s happen, entries
-    /// get removed. A missing entry is considered equivalent to an empty slice.
-    passive_data: RefCell<HashMap<DataIndex, Arc<[u8]>>>,
+    /// Passive data segments dropped by this instance.
+    ///
+    /// The immutable segment bytes remain owned by the shared `ModuleInfo`;
+    /// instances only need to record the segments whose logical length has
+    /// become zero after `data.drop`.
+    dropped_passive_data: RefCell<Vec<DataIndex>>,
+
+    /// Canonical extern handles for deferred export materialization.
+    ///
+    /// This is deliberately disabled for ordinary eager instances: populating
+    /// both their public export map and a second full cache would only increase
+    /// memory use. Deferred instances opt in, and the cache is keyed by the
+    /// underlying declaration so aliases share one local `VMFunction` handle.
+    deferred_export_cache: Option<HashMap<ExportIndex, VMExtern>>,
 
     /// Mapping of function indices to their func ref backing data. `VMFuncRef`s
     /// will point to elements here for functions defined by this instance.
@@ -240,7 +254,7 @@ impl Instance {
             return;
         };
         unsafe {
-            *base.as_ptr().add(index as usize) = anyfunc_from_funcref(funcref);
+            *base.as_ptr().add(index as usize) = VMCallerCheckedAnyfunc::from_funcref(funcref);
         }
     }
 
@@ -254,7 +268,7 @@ impl Instance {
                 unreachable!("fixed funcref tables cannot contain externrefs");
             };
             unsafe {
-                *base.as_ptr().add(index as usize) = anyfunc_from_funcref(funcref);
+                *base.as_ptr().add(index as usize) = VMCallerCheckedAnyfunc::from_funcref(funcref);
             }
         }
     }
@@ -859,8 +873,19 @@ impl Instance {
         // https://webassembly.github.io/bulk-memory-operations/core/exec/instructions.html#exec-memory-init
 
         let memory = self.get_vmmemory(memory_index);
-        let passive_data = self.passive_data.borrow();
-        let data = passive_data.get(&data_index).map_or(&[][..], |d| &**d);
+        let was_dropped = self
+            .dropped_passive_data
+            .borrow()
+            .binary_search(&data_index)
+            .is_ok();
+        let data = if was_dropped {
+            &[][..]
+        } else {
+            self.module
+                .passive_data
+                .get(&data_index)
+                .map_or(&[][..], |data| &**data)
+        };
 
         let current_length = unsafe { memory.vmmemory().as_ref().current_length };
         if src.checked_add(len).is_none_or(|n| n as usize > data.len())
@@ -876,8 +901,12 @@ impl Instance {
 
     /// Drop the given data segment, truncating its length to zero.
     pub(crate) fn data_drop(&self, data_index: DataIndex) {
-        let mut passive_data = self.passive_data.borrow_mut();
-        passive_data.remove(&data_index);
+        if self.module.passive_data.contains_key(&data_index) {
+            let mut dropped = self.dropped_passive_data.borrow_mut();
+            if let Err(position) = dropped.binary_search(&data_index) {
+                dropped.insert(position, data_index);
+            }
+        }
     }
 
     /// Get a table by index regardless of whether it is locally-defined or an
@@ -1140,8 +1169,8 @@ impl VMInstance {
         allocator: InstanceAllocator,
         module: Arc<ModuleInfo>,
         context: &mut StoreObjects,
-        finished_functions: BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>,
-        finished_function_call_trampolines: BoxedSlice<SignatureIndex, VMTrampoline>,
+        finished_functions: Arc<BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>>,
+        finished_function_call_trampolines: Arc<BoxedSlice<SignatureIndex, VMTrampoline>>,
         finished_memories: BoxedSlice<LocalMemoryIndex, InternalStoreHandle<VMMemory>>,
         finished_tables: BoxedSlice<LocalTableIndex, InternalStoreHandle<VMTable>>,
         finished_globals: BoxedSlice<LocalGlobalIndex, InternalStoreHandle<VMGlobal>>,
@@ -1155,15 +1184,6 @@ impl VMInstance {
                 .map(|m: &InternalStoreHandle<VMTag>| VMSharedTagIndex::new(m.index() as u32))
                 .collect::<PrimaryMap<TagIndex, VMSharedTagIndex>>()
                 .into_boxed_slice();
-            let passive_data = RefCell::new(
-                module
-                    .passive_data
-                    .clone()
-                    .into_iter()
-                    .map(|(idx, bytes)| (idx, Arc::from(bytes)))
-                    .collect::<HashMap<_, _>>(),
-            );
-
             let handle = {
                 let offsets = allocator.offsets().clone();
                 // use dummy value to create an instance so we can get the vmctx pointer
@@ -1181,7 +1201,8 @@ impl VMInstance {
                     functions: finished_functions,
                     function_call_trampolines: finished_function_call_trampolines,
                     passive_elements: Default::default(),
-                    passive_data,
+                    dropped_passive_data: Default::default(),
+                    deferred_export_cache: None,
                     funcrefs,
                     imported_funcrefs,
                     vmctx: VMContext {},
@@ -1243,7 +1264,6 @@ impl VMInstance {
                 instance.builtin_functions_ptr(),
                 VMBuiltinFunctionsArray::initialized(),
             );
-
             // Perform infallible initialization in this constructor, while fallible
             // initialization is deferred to the `initialize` method.
             initialize_passive_elements(instance);
@@ -1322,9 +1342,19 @@ impl VMInstance {
 
     /// Lookup an export with the given export declaration.
     pub fn lookup_by_declaration(&mut self, export: ExportIndex) -> VMExtern {
+        if let Some(cached) = self
+            .instance()
+            .deferred_export_cache
+            .as_ref()
+            .and_then(|cache| cache.get(&export))
+            .copied()
+        {
+            return cached;
+        }
+
         let instance = self.instance();
 
-        match export {
+        let extern_ = match export {
             ExportIndex::Function(index) => {
                 let sig_index = &instance.module.functions[index];
                 let handle = if let Some(def_index) = instance.module.local_func_index(index) {
@@ -1383,6 +1413,22 @@ impl VMInstance {
                 let handle = instance.tags[index];
                 VMExtern::Tag(handle)
             }
+        };
+
+        if let Some(cache) = self.instance_mut().deferred_export_cache.as_mut() {
+            cache.insert(export, extern_);
+        }
+
+        extern_
+    }
+
+    /// Enables identity-preserving deferred export lookup for this instance.
+    ///
+    /// Ordinary eager instances intentionally leave this disabled so they do
+    /// not retain a second copy of their complete export set.
+    pub fn enable_deferred_export_cache(&mut self) {
+        if self.instance().deferred_export_cache.is_none() {
+            self.instance_mut().deferred_export_cache = Some(HashMap::new());
         }
     }
 
@@ -1714,13 +1760,6 @@ fn initialize_globals(instance: &Instance) {
     }
 }
 
-fn anyfunc_from_funcref(funcref: Option<VMFuncRef>) -> VMCallerCheckedAnyfunc {
-    match funcref {
-        Some(funcref) => unsafe { *funcref.0.as_ptr() },
-        None => VMCallerCheckedAnyfunc::null(),
-    }
-}
-
 /// Eagerly builds all the `VMFuncRef`s for imported and local functions so that all
 /// future funcref operations are just looking up this data.
 fn build_funcrefs(
@@ -1762,4 +1801,162 @@ fn build_funcrefs(
         func_refs.into_boxed_slice(),
         imported_func_refs.into_boxed_slice(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InstanceAllocator, VMInstance};
+    use crate::{
+        FunctionBodyPtr, Imports, StoreObjects, VMContext, VMFunctionBody, VMSignatureHash,
+        VMTrampoline,
+    };
+    use std::{ptr::NonNull, sync::Arc};
+    use wasmer_types::{
+        FunctionType, LocalFunctionIndex, ModuleInfo, RawValue, SignatureIndex, TagIndex,
+        entity::{BoxedSlice, EntityRef, PrimaryMap},
+    };
+
+    unsafe extern "C" fn test_trampoline(
+        _vmctx: *mut VMContext,
+        _callee: *const VMFunctionBody,
+        _values: *mut RawValue,
+    ) {
+    }
+
+    fn empty_boxed_slice<K, V>() -> BoxedSlice<K, V>
+    where
+        K: wasmer_types::entity::EntityRef,
+    {
+        PrimaryMap::<K, V>::new().into_boxed_slice()
+    }
+
+    unsafe fn new_test_instance(
+        module: Arc<ModuleInfo>,
+        context: &mut StoreObjects,
+        functions: Arc<BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>>,
+        trampolines: Arc<BoxedSlice<SignatureIndex, VMTrampoline>>,
+    ) -> VMInstance {
+        let (allocator, memories, tables, globals) = InstanceAllocator::new(&module);
+        assert!(memories.is_empty());
+        assert!(tables.is_empty());
+        assert!(globals.is_empty());
+
+        unsafe {
+            VMInstance::new(
+                allocator,
+                module,
+                context,
+                functions,
+                trampolines,
+                empty_boxed_slice(),
+                empty_boxed_slice(),
+                empty_boxed_slice(),
+                empty_boxed_slice::<TagIndex, _>(),
+                Imports::none(),
+                PrimaryMap::from_iter([VMSignatureHash::new(7)]).into_boxed_slice(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn test_module_and_function_tables() -> (
+        Arc<ModuleInfo>,
+        FunctionBodyPtr,
+        Arc<BoxedSlice<LocalFunctionIndex, FunctionBodyPtr>>,
+        Arc<BoxedSlice<SignatureIndex, VMTrampoline>>,
+    ) {
+        let mut module = ModuleInfo::new();
+        let signature = module.signatures.push(FunctionType::new([], []));
+        module.functions.push(signature);
+        let module = Arc::new(module);
+
+        let function = FunctionBodyPtr(NonNull::<VMFunctionBody>::dangling().as_ptr());
+        let functions = Arc::new(PrimaryMap::from_iter([function]).into_boxed_slice());
+        let trampolines =
+            Arc::new(PrimaryMap::from_iter([test_trampoline as VMTrampoline]).into_boxed_slice());
+
+        (module, function, functions, trampolines)
+    }
+
+    #[test]
+    fn immutable_function_tables_are_shared_by_two_instances() {
+        let (module, _function, functions, trampolines) = test_module_and_function_tables();
+
+        let mut context = StoreObjects::default();
+        let first = unsafe {
+            new_test_instance(
+                Arc::clone(&module),
+                &mut context,
+                Arc::clone(&functions),
+                Arc::clone(&trampolines),
+            )
+        };
+        let second = unsafe {
+            new_test_instance(
+                module,
+                &mut context,
+                Arc::clone(&functions),
+                Arc::clone(&trampolines),
+            )
+        };
+
+        assert!(Arc::ptr_eq(
+            &first.instance().functions,
+            &second.instance().functions
+        ));
+        assert!(Arc::ptr_eq(
+            &first.instance().function_call_trampolines,
+            &second.instance().function_call_trampolines
+        ));
+        assert_eq!(Arc::strong_count(&functions), 3);
+        assert_eq!(Arc::strong_count(&trampolines), 3);
+    }
+
+    #[test]
+    fn shared_function_tables_outlive_artifact_owner_and_peer_instance() {
+        let (module, function, functions, trampolines) = test_module_and_function_tables();
+        let function_allocation = Arc::as_ptr(&functions);
+        let trampoline_allocation = Arc::as_ptr(&trampolines);
+
+        let mut context = StoreObjects::default();
+        let first = unsafe {
+            new_test_instance(
+                Arc::clone(&module),
+                &mut context,
+                Arc::clone(&functions),
+                Arc::clone(&trampolines),
+            )
+        };
+        let second = unsafe {
+            new_test_instance(
+                module,
+                &mut context,
+                Arc::clone(&functions),
+                Arc::clone(&trampolines),
+            )
+        };
+
+        // Model dropping the artifact/module's owners and then one instance.
+        drop(functions);
+        drop(trampolines);
+        drop(first);
+
+        assert_eq!(
+            Arc::as_ptr(&second.instance().functions),
+            function_allocation
+        );
+        assert_eq!(
+            Arc::as_ptr(&second.instance().function_call_trampolines),
+            trampoline_allocation
+        );
+        assert_eq!(Arc::strong_count(&second.instance().functions), 1);
+        assert_eq!(
+            second.instance().functions[LocalFunctionIndex::new(0)].0,
+            function.0
+        );
+        assert!(std::ptr::fn_addr_eq(
+            second.instance().function_call_trampolines[SignatureIndex::new(0)],
+            test_trampoline as VMTrampoline
+        ));
+    }
 }

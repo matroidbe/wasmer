@@ -10,9 +10,11 @@ use crate::{
         ModuleInput, TaintReason,
         module_cache::HashedModuleData,
         task_manager::{
-            TaskWasm, TaskWasmRecycle, TaskWasmRecycleProperties, TaskWasmRunProperties,
+            TaskWasm, TaskWasmAcceptedExecutionGuard, TaskWasmRecycle, TaskWasmRecycleProperties,
+            TaskWasmRunProperties,
         },
     },
+    state::PreinitializedMemoryImageMode,
     state::context_switching::ContextSwitchingEnvironment,
     syscalls::rewind_ext,
 };
@@ -128,6 +130,29 @@ pub fn spawn_exec_module(
     env: WasiEnv,
     runtime: &Arc<dyn Runtime + Send + Sync + 'static>,
 ) -> Result<TaskJoinHandle, SpawnError> {
+    spawn_exec_module_with_preinitialized_memory_image(module, env, runtime, None)
+}
+
+pub fn spawn_exec_module_with_preinitialized_memory_image(
+    module: Module,
+    env: WasiEnv,
+    runtime: &Arc<dyn Runtime + Send + Sync + 'static>,
+    preinitialized_memory_image: Option<PreinitializedMemoryImageMode>,
+) -> Result<TaskJoinHandle, SpawnError> {
+    // A fresh executable image must not see inherited mappings as active in
+    // its new linear memory. Convert them transactionally into address/backing
+    // reservations before Wasmer can instantiate (and run a module start
+    // function). If task admission fails, the guard restores the old image's
+    // registry so exec failure remains non-destructive.
+    let shared_memory_exec = env
+        .state
+        .prepare_shared_memory_for_exec()
+        .map_err(|errno| {
+            SpawnError::Other(Box::new(std::io::Error::other(format!(
+                "failed to prepare shared-memory exec reservations: {errno}"
+            ))))
+        })?;
+
     // Create a new task manager
     let tasks = runtime.task_manager();
 
@@ -139,20 +164,23 @@ pub fn spawn_exec_module(
         // Create a thread that will run this process
         let tasks_outer = tasks.clone();
 
-        tasks_outer
-            .task_wasm(
-                TaskWasm::new(Box::new(run_exec), env, module, true, true).with_pre_run(Box::new(
-                    |ctx, store| {
-                        Box::pin(async move {
-                            ctx.data(store).state.fs.close_cloexec_fds().await;
-                        })
-                    },
-                )),
-            )
-            .map_err(|err| {
-                error!("wasi[{}]::failed to launch module - {}", pid, err);
-                SpawnError::Other(Box::new(err))
-            })?
+        let accepted_run_exec = move |props| {
+            shared_memory_exec.commit();
+            run_exec(props);
+        };
+        let mut task = TaskWasm::new(Box::new(accepted_run_exec), env, module, true, true)
+            .with_pre_run(Box::new(|ctx, store| {
+                Box::pin(async move {
+                    ctx.data(store).state.fs.close_cloexec_fds().await;
+                })
+            }));
+        if let Some(image) = preinitialized_memory_image {
+            task = task.with_preinitialized_memory_image(image);
+        }
+        tasks_outer.task_wasm(task).map_err(|err| {
+            error!("wasi[{}]::failed to launch module - {}", pid, err);
+            SpawnError::Other(Box::new(err))
+        })?;
     };
 
     Ok(join_handle)
@@ -163,9 +191,15 @@ pub fn spawn_exec_module(
 /// otherwise it will cause a panic
 unsafe fn run_recycle(
     callback: Option<Box<TaskWasmRecycle>>,
+    execution_guard: Option<TaskWasmAcceptedExecutionGuard>,
     ctx: WasiFunctionEnv,
     mut store: Store,
 ) {
+    // Terminal status must be visible before this point. Releasing the lease
+    // makes join/reinit observe real guest quiescence before the recyclable
+    // environment is published to another request.
+    ctx.data_mut(&mut store).clear_task_wasm_execution();
+    drop(execution_guard);
     if let Some(callback) = callback {
         let env = ctx.data_mut(&mut store);
         let memory = unsafe { env.memory() }.clone();
@@ -186,6 +220,7 @@ pub fn run_exec(props: TaskWasmRunProperties) {
     // Create the WasiFunctionEnv
     let thread = WasiThreadRunGuard::new(ctx.data(&store).thread.clone());
     let recycle = props.recycle;
+    let execution_guard = props.execution_guard;
 
     // Perform the initialization
     // If this module exports an _initialize function, run that first.
@@ -206,7 +241,7 @@ pub fn run_exec(props: TaskWasmRunProperties) {
             thread.thread.set_status_finished(Err(err.into()));
             ctx.data(&store)
                 .blocking_on_exit(Some(Errno::Noexec.into()));
-            unsafe { run_recycle(recycle, ctx, store) };
+            unsafe { run_recycle(recycle, execution_guard, ctx, store) };
             return;
         }
     }
@@ -221,7 +256,7 @@ pub fn run_exec(props: TaskWasmRunProperties) {
             thread.thread.set_status_finished(Err(err));
             ctx.data(&store)
                 .blocking_on_exit(Some(Errno::Noexec.into()));
-            unsafe { run_recycle(recycle, ctx, store) };
+            unsafe { run_recycle(recycle, execution_guard, ctx, store) };
             return;
         }
     };
@@ -231,7 +266,7 @@ pub fn run_exec(props: TaskWasmRunProperties) {
     // TODO: rewrite to use crate::run_wasi_func
 
     // Call the module
-    call_module(ctx, store, thread, rewind_state, recycle);
+    call_module(ctx, store, thread, rewind_state, recycle, execution_guard);
 }
 
 fn get_start(ctx: &WasiFunctionEnv, store: &Store) -> Option<Function> {
@@ -252,6 +287,7 @@ fn call_module(
     handle: WasiThreadRunGuard,
     rewind_state: Option<(RewindState, RewindResultType)>,
     recycle: Option<Box<TaskWasmRecycle>>,
+    execution_guard: Option<TaskWasmAcceptedExecutionGuard>,
 ) {
     let env = ctx.data(&store);
     let pid = env.pid();
@@ -272,7 +308,15 @@ fn call_module(
             );
             if res != Errno::Success {
                 ctx.data().blocking_on_exit(Some(res.into()));
-                unsafe { run_recycle(recycle, WasiFunctionEnv { env: ctx.as_ref() }, store) };
+                handle.thread.set_status_finished(Ok(res.into()));
+                unsafe {
+                    run_recycle(
+                        recycle,
+                        execution_guard,
+                        WasiFunctionEnv { env: ctx.as_ref() },
+                        store,
+                    )
+                };
                 return;
             }
         } else {
@@ -285,7 +329,15 @@ fn call_module(
             );
             if res != Errno::Success {
                 ctx.data().blocking_on_exit(Some(res.into()));
-                unsafe { run_recycle(recycle, WasiFunctionEnv { env: ctx.as_ref() }, store) };
+                handle.thread.set_status_finished(Ok(res.into()));
+                unsafe {
+                    run_recycle(
+                        recycle,
+                        execution_guard,
+                        WasiFunctionEnv { env: ctx.as_ref() },
+                        store,
+                    )
+                };
                 return;
             }
         };
@@ -297,7 +349,8 @@ fn call_module(
         debug!("wasi[{}]::exec-failed: missing _start function", pid);
         ctx.data(&store)
             .blocking_on_exit(Some(Errno::Noexec.into()));
-        unsafe { run_recycle(recycle, ctx, store) };
+        handle.thread.set_status_finished(Ok(Errno::Noexec.into()));
+        unsafe { run_recycle(recycle, execution_guard, ctx, store) };
         return;
     };
 
@@ -335,8 +388,9 @@ fn call_module(
             Ok(WasiError::DeepSleep(deep)) => {
                 // Create the callback that will be invoked when the thread respawns after a deep sleep
                 let rewind = deep.rewind;
+                let terminal_thread = handle.thread.clone();
                 let respawn = {
-                    move |ctx, store, rewind_result| {
+                    move |ctx, store, rewind_result, execution_guard| {
                         // Call the thread
                         call_module(
                             ctx,
@@ -344,15 +398,26 @@ fn call_module(
                             handle,
                             Some((rewind, RewindResultType::RewindWithResult(rewind_result))),
                             recycle,
+                            execution_guard,
                         );
                     }
                 };
 
                 // Spawns the WASM process after a trigger
                 if let Err(err) = unsafe {
-                    tasks.resume_wasm_after_poller(Box::new(respawn), ctx, store, deep.trigger)
+                    tasks.resume_wasm_after_poller(
+                        Box::new(respawn),
+                        ctx,
+                        store,
+                        deep.trigger,
+                        execution_guard,
+                    )
                 } {
                     debug!("failed to go into deep sleep - {}", err);
+                    terminal_thread.set_status_finished(Err(RuntimeError::new(format!(
+                        "failed to resume process after deep sleep: {err}"
+                    ))
+                    .into()));
                 }
                 return;
             }
@@ -366,6 +431,7 @@ fn call_module(
                 runtime.on_taint(TaintReason::DlSymbolResolutionFailed(symbol.clone()));
                 Err(WasiError::DlSymbolResolutionFailed(symbol).into())
             }
+            Ok(WasiError::StoreSnapshot(err)) => Err(WasiError::StoreSnapshot(err).into()),
             Err(err) => {
                 runtime.on_taint(TaintReason::RuntimeError(err.clone()));
                 Err(WasiRuntimeError::from(err))
@@ -391,10 +457,9 @@ fn call_module(
 
     // Cleanup the environment
     ctx.data(&store).blocking_on_exit(Some(code));
-    unsafe { run_recycle(recycle, ctx, store) };
-
     debug!("wasi[{pid}]::main() has exited with {code}");
     handle.thread.set_status_finished(ret.map(|a| a.into()));
+    unsafe { run_recycle(recycle, execution_guard, ctx, store) };
 }
 
 #[allow(clippy::type_complexity)]
@@ -417,6 +482,7 @@ fn resume_vfork(
             Some(WasiError::ThreadExit) => (None, wasmer_wasix_types::wasi::ExitCode::from(0u16)),
             Some(WasiError::UnknownWasiVersion) => (None, Errno::Noexec.into()),
             Some(WasiError::DlSymbolResolutionFailed(_)) => (None, Errno::Nolink.into()),
+            Some(WasiError::StoreSnapshot(_)) => (None, Errno::Noexec.into()),
             None => (
                 Some(WasiRuntimeError::from(err.clone())),
                 Errno::Unknown.into(),
@@ -447,10 +513,16 @@ fn resume_vfork(
         vfork.env.swap_inner(ctx.data_mut(&mut store));
         std::mem::swap(vfork.env.as_mut(), ctx.data_mut(&mut store));
         let mut child_env = *vfork.env;
+        // A well-defined parent return is normally still owned by the
+        // original TaskWasm. Preserve one supplemental guard only if a
+        // continuation transferred that ownership while the child ran.
+        ctx.data_mut(&mut store)
+            .restore_parent_execution_guard(vfork.parent_execution);
         child_env.owned_handles.push(vfork.handle);
 
-        // Terminate the child process
-        child_env.process.terminate(code);
+        // Terminal status precedes release of the vfork child's execution
+        // lease; the restored parent guard remains with the active env.
+        vfork.child_execution.finish(Ok(code));
 
         // If the vfork contained a context-switching environment, exit now
         if ctx.data(&store).context_switching_environment.is_some() {
@@ -520,5 +592,87 @@ fn resume_vfork(
         }
     } else {
         (store, Ok(None))
+    }
+}
+
+#[cfg(all(test, feature = "sys-thread"))]
+mod lifecycle_tests {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::{
+        PluggableRuntime,
+        runtime::task_manager::tokio::TokioTaskManager,
+        runtime::task_manager::{TaskWasm, TaskWasmRunProperties},
+    };
+    use wasmer::Engine;
+
+    #[test]
+    fn run_exec_panic_terminalizes_before_releasing_accepted_guard() {
+        let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime_guard = tokio_runtime.enter();
+        let engine = Engine::default();
+        let mut runtime = PluggableRuntime::new(Arc::new(TokioTaskManager::new(
+            tokio_runtime.handle().clone(),
+        )));
+        runtime.set_engine(engine.clone());
+        let env = WasiEnv::builder("run-exec-panic-test")
+            .runtime(Arc::new(runtime))
+            .build()
+            .unwrap();
+        let process = env.process.clone();
+        let thread = env.thread.clone();
+        let module = Module::new(
+            &engine,
+            br#"(module (memory (export "memory") 1) (func (export "_start")))"#,
+        )
+        .unwrap();
+        let task = TaskWasm::new(Box::new(|_| {}), env.clone(), module, false, false);
+        let TaskWasm {
+            env: mut task_env,
+            execution_lease,
+            ..
+        } = task;
+        let accepted = execution_lease
+            .expect("test TaskWasm must acquire its pending execution guard")
+            .accept_callback(&mut task_env);
+
+        // A raw, uninstantiated WasiFunctionEnv makes concrete run_exec panic
+        // while looking up its module handles, after both the run guard and
+        // accepted execution guard have been installed.
+        let mut store = task_env.runtime().new_store();
+        let ctx = WasiFunctionEnv::new(&mut store, task_env);
+        let observer_process = process.clone();
+        let observer_thread = thread.clone();
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let observer = std::thread::spawn(move || {
+            observer_process.wait_for_execution_quiescence_blocking();
+            let _ = observed_tx.send(observer_thread.try_join());
+        });
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_exec(TaskWasmRunProperties {
+                ctx,
+                store,
+                trigger_result: None,
+                recycle: None,
+                execution_guard: Some(accepted),
+            });
+        }));
+
+        assert!(panic.is_err());
+        let status = observed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .expect("run_exec panic released quiescence before terminal status");
+        assert!(status.is_err());
+        assert_eq!(process.lock().execution_leases, 0);
+        observer.join().unwrap();
     }
 }

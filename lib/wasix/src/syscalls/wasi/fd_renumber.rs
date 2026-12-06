@@ -54,9 +54,6 @@ pub(crate) fn fd_renumber_internal(
     from: WasiFd,
     to: WasiFd,
 ) -> Result<Errno, WasiError> {
-    if from == to {
-        return Ok(Errno::Success);
-    }
     let env = ctx.data();
     let (_, mut state) = unsafe { env.get_memory_and_wasi_state(&ctx, 0) };
 
@@ -68,7 +65,11 @@ pub(crate) fn fd_renumber_internal(
         let mut fd_map = state.fs.fd_map.write().unwrap();
 
         // Validate the source first. If `from` is invalid we must not mutate `to`.
-        let fd_entry = wasi_try_ok!(fd_map.get(from).ok_or(Errno::Badf));
+        wasi_try_ok!(fd_map.get(from).ok_or(Errno::Badf));
+
+        if from == to {
+            return Ok(Errno::Success);
+        }
 
         // Never allow renumbering over preopens.
         if let Some(target_fd) = fd_map.get(to)
@@ -79,28 +80,11 @@ pub(crate) fn fd_renumber_internal(
             return Ok(Errno::Notsup);
         }
 
-        let new_fd_entry = Fd {
-            inner: FdInner {
-                offset: fd_entry.inner.offset.clone(),
-                rights: fd_entry.inner.rights_inheriting,
-                fd_flags: {
-                    let mut f = fd_entry.inner.fd_flags;
-                    f.set(Fdflagsext::CLOEXEC, false);
-                    f
-                },
-                ..fd_entry.inner
-            },
-            inode: fd_entry.inode.clone(),
-            ..*fd_entry
-        };
-
-        // Remove the target FD under the same lock (replaces the separate
-        // close_fd call which would acquire its own lock).
-        old_fd = fd_map.remove(to);
-
-        if !fd_map.insert(true, to, new_fd_entry) {
-            panic!("Internal error: expected FD {to} to be free after closing in fd_renumber");
-        }
+        // This is a move, not dup-to: source ownership remains accounted for
+        // and the source slot ceases to exist in the same critical section.
+        old_fd = fd_map
+            .renumber_deferred(from, to)
+            .expect("source was validated while holding the fd-map write lock");
     }
     // Flush and drop the old FD outside the lock. The flush is best-effort:
     // failures are intentionally ignored so fd_renumber result depends only on
@@ -114,6 +98,9 @@ pub(crate) fn fd_renumber_internal(
             _ => None,
         }
     });
+    if let Some(old_fd) = old_fd.as_ref() {
+        old_fd.release_descriptor();
+    }
     drop(old_fd);
 
     if let Some(file) = flush_target {

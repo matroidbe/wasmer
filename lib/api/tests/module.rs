@@ -4,6 +4,27 @@ use wasm_bindgen_test::*;
 
 use wasmer::*;
 
+#[cfg(all(feature = "sys", feature = "compiler"))]
+use std::io::{Seek, Write};
+#[cfg(all(
+    feature = "sys",
+    feature = "compiler",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(all(
+    feature = "sys",
+    feature = "compiler",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+use wasmer::sys::CodeMemoryPolicy;
+#[cfg(all(feature = "sys", feature = "compiler"))]
+use wasmer::sys::{NativeEngineExt, OwnedBuffer};
+#[cfg(all(feature = "sys", feature = "compiler"))]
+use wasmer_types::MetadataHeader;
+
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -28,6 +49,367 @@ fn module_set_name() -> Result<(), String> {
 
     module.set_name("new_name");
     assert_eq!(module.name(), Some("new_name"));
+
+    Ok(())
+}
+
+#[cfg(all(feature = "sys", feature = "compiler"))]
+fn mapped_artifact(bytes: &[u8]) -> Result<OwnedBuffer, String> {
+    let mut artifact_file = tempfile::tempfile().map_err(|error| error.to_string())?;
+    artifact_file
+        .write_all(bytes)
+        .map_err(|error| error.to_string())?;
+    artifact_file.rewind().map_err(|error| error.to_string())?;
+    OwnedBuffer::from_file(&artifact_file).map_err(|error| error.to_string())
+}
+
+#[test]
+#[cfg(all(feature = "sys", feature = "compiler"))]
+fn serialized_artifact_inspector_returns_embedded_hash() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(
+        &compiler_store,
+        r#"(module (func (export "answer") (result i32) i32.const 42))"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let expected_hash = compiled
+        .info()
+        .hash
+        .ok_or_else(|| "compiled module is missing its hash".to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+    let mapping = mapped_artifact(&serialized)?;
+
+    let engine = Engine::headless();
+    let inspected_hash = engine
+        .inspect_serialized_artifact(&mapping)
+        .map_err(|error| error.to_string())?;
+
+    assert_eq!(inspected_hash, expected_hash);
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "sys", feature = "compiler"))]
+fn serialized_artifact_inspector_checks_magic_abi_and_archive() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(&compiler_store, "(module)").map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+    let engine = Engine::headless();
+
+    let mut wrong_magic = serialized.to_vec();
+    wrong_magic[0] ^= 0xff;
+    let error = engine
+        .inspect_serialized_artifact(&mapped_artifact(&wrong_magic)?)
+        .expect_err("an invalid universal magic must be rejected");
+    assert!(matches!(error, DeserializeError::Incompatible(_)));
+
+    let mut wrong_abi = serialized.to_vec();
+    const UNIVERSAL_MAGIC_LEN: usize = 16;
+    const METADATA_VERSION_OFFSET: usize = UNIVERSAL_MAGIC_LEN + 8;
+    wrong_abi[METADATA_VERSION_OFFSET..METADATA_VERSION_OFFSET + std::mem::size_of::<u32>()]
+        .copy_from_slice(&(MetadataHeader::CURRENT_VERSION + 1).to_ne_bytes());
+    let error = engine
+        .inspect_serialized_artifact(&mapped_artifact(&wrong_abi)?)
+        .expect_err("an incompatible metadata ABI must be rejected");
+    assert!(matches!(error, DeserializeError::Incompatible(_)));
+
+    let mut invalid_archive = b"wasmer-universal".to_vec();
+    invalid_archive.extend(MetadataHeader::new(1).into_bytes());
+    invalid_archive.push(0);
+    let error = engine
+        .inspect_serialized_artifact(&mapped_artifact(&invalid_archive)?)
+        .expect_err("a malformed rkyv archive must be rejected");
+    assert!(matches!(error, DeserializeError::CorruptedBinary(_)));
+
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "sys", feature = "compiler"))]
+fn detached_artifact_passive_data_has_instance_local_drop_state() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(
+        &compiler_store,
+        r#"(module
+            (memory (export "memory") 1)
+            (data $payload "artifact")
+            (func (export "init") (param $dst i32) (param $src i32) (param $len i32)
+                local.get $dst
+                local.get $src
+                local.get $len
+                memory.init $payload)
+            (func (export "drop")
+                data.drop $payload)
+        )"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+
+    let engine = Engine::headless();
+    let detached =
+        unsafe { engine.deserialize_from_mmapped_buffer_detached(mapped_artifact(&serialized)?) }
+            .map_err(|error| error.to_string())?;
+
+    let mut store = Store::new(engine);
+    let first =
+        Instance::new(&mut store, &detached, &imports! {}).map_err(|error| error.to_string())?;
+    let second =
+        Instance::new(&mut store, &detached, &imports! {}).map_err(|error| error.to_string())?;
+    let first_init = first
+        .exports
+        .get_typed_function::<(i32, i32, i32), ()>(&store, "init")
+        .map_err(|error| error.to_string())?;
+    let first_drop = first
+        .exports
+        .get_typed_function::<(), ()>(&store, "drop")
+        .map_err(|error| error.to_string())?;
+    let second_init = second
+        .exports
+        .get_typed_function::<(i32, i32, i32), ()>(&store, "init")
+        .map_err(|error| error.to_string())?;
+    let second_memory = second
+        .exports
+        .get_memory("memory")
+        .map_err(|error| error.to_string())?
+        .clone();
+
+    first_drop
+        .call(&mut store)
+        .map_err(|error| error.to_string())?;
+    first_init
+        .call(&mut store, 0, 0, 1)
+        .expect_err("the first detached instance must observe its data.drop");
+
+    // Instance module handles keep the detached metadata, including passive
+    // bytes, alive independently of the original detached `Module` handle.
+    drop(detached);
+    second_init
+        .call(&mut store, 32, 0, 8)
+        .map_err(|error| error.to_string())?;
+    let mut copied = [0_u8; 8];
+    second_memory
+        .view(&store)
+        .read(32, &mut copied)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(&copied, b"artifact");
+
+    Ok(())
+}
+
+#[test]
+#[cfg(all(
+    feature = "sys",
+    feature = "compiler",
+    feature = "cranelift",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn serialized_artifact_inspector_checks_native_cpu_features() -> Result<(), String> {
+    use wasmer::sys::{CpuFeature, Cranelift, Features, Target, Triple};
+
+    let compiler_store = Store::default();
+    let compiled = Module::new(&compiler_store, "(module)").map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+    let mapping = mapped_artifact(&serialized)?;
+
+    let inspection_engine = <Engine as NativeEngineExt>::new(
+        Box::new(Cranelift::default()),
+        Target::new(Triple::host(), CpuFeature::set()),
+        Features::default(),
+    );
+    let error = inspection_engine
+        .inspect_serialized_artifact(&mapping)
+        .expect_err("an artifact requiring unavailable CPU features must be rejected");
+
+    assert!(matches!(error, DeserializeError::Incompatible(_)));
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "sys", feature = "compiler"))]
+fn detached_mmapped_module_executes_without_retaining_serializable_state() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(
+        &compiler_store,
+        r#"(module
+            (memory 1)
+            (data (i32.const 1024) "sealed")
+            (func (export "answer") (result i32) i32.const 42)
+        )"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+
+    let mapping = mapped_artifact(&serialized)?;
+
+    let engine = Engine::headless();
+    let detached = unsafe { engine.deserialize_from_mmapped_buffer_detached(mapping) }
+        .map_err(|error| error.to_string())?;
+    assert!(
+        detached.serialize().is_err(),
+        "a detached runtime module must not retain state only needed for re-serialization"
+    );
+
+    let mut store = Store::new(engine);
+    let instance =
+        Instance::new(&mut store, &detached, &imports! {}).map_err(|error| error.to_string())?;
+    let answer = instance
+        .exports
+        .get_typed_function::<(), i32>(&store, "answer")
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        answer.call(&mut store).map_err(|error| error.to_string())?,
+        42
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(all(
+    feature = "sys",
+    feature = "compiler",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn abandoned_pending_detached_activation_releases_strict_code_memory() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(
+        &compiler_store,
+        r#"(module (func (export "answer") (result i32) i32.const 42))"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+
+    let directory = tempfile::Builder::new()
+        .prefix("wasmer-pending-code-memory-module-test-")
+        .tempdir_in("/var/tmp")
+        .map_err(|error| error.to_string())?;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| error.to_string())?;
+    let policy = CodeMemoryPolicy::strict_linux_x86_64_file_backed(directory.path())?;
+    let mut engine = Engine::headless();
+    engine.set_code_memory_policy(policy)?;
+
+    let baseline = engine.as_sys().code_memory_allocation_count();
+    let pending = unsafe {
+        engine.deserialize_from_mmapped_buffer_detached_pending(mapped_artifact(&serialized)?)
+    }
+    .map_err(|error| error.to_string())?;
+    assert_eq!(engine.as_sys().code_memory_allocation_count(), baseline + 1);
+    assert!(pending.module_hash().is_some());
+
+    drop(pending);
+    assert_eq!(engine.as_sys().code_memory_allocation_count(), baseline);
+    Ok(())
+}
+
+#[test]
+#[cfg(all(
+    feature = "sys",
+    feature = "compiler",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn detached_module_executes_from_strict_relocated_regular_file_code_memory() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(
+        &compiler_store,
+        r#"(module $strict_detached_frames
+            (func $inner (unreachable))
+            (func (export "answer") (result i32) i32.const 42)
+            (func (export "run") (call $inner))
+        )"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+
+    let directory = tempfile::Builder::new()
+        .prefix("wasmer-strict-code-memory-module-test-")
+        .tempdir_in("/var/tmp")
+        .map_err(|error| error.to_string())?;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| error.to_string())?;
+    let policy = CodeMemoryPolicy::strict_linux_x86_64_file_backed(directory.path())?;
+    let mut engine = Engine::headless();
+    engine.set_code_memory_policy(policy)?;
+    let detached =
+        unsafe { engine.deserialize_from_mmapped_buffer_detached(mapped_artifact(&serialized)?) }
+            .map_err(|error| error.to_string())?;
+
+    let mut store = Store::new(engine);
+    let instance =
+        Instance::new(&mut store, &detached, &imports! {}).map_err(|error| error.to_string())?;
+    let answer = instance
+        .exports
+        .get_typed_function::<(), i32>(&store, "answer")
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        answer.call(&mut store).map_err(|error| error.to_string())?,
+        42
+    );
+
+    let run = instance
+        .exports
+        .get_typed_function::<(), ()>(&store, "run")
+        .map_err(|error| error.to_string())?;
+    let error = run
+        .call(&mut store)
+        .expect_err("strict detached code must trap");
+    let trace = error.trace();
+    assert_eq!(trace.len(), 2, "strict code must retain both trap frames");
+    assert_eq!(trace[0].module_name(), "strict_detached_frames");
+    assert_eq!(trace[0].func_index(), 0);
+    assert_eq!(trace[0].function_name(), Some("inner"));
+    assert_eq!(trace[1].module_name(), "strict_detached_frames");
+    assert_eq!(trace[1].func_index(), 2);
+    assert_eq!(trace[1].function_name(), None);
+    assert!(error.message().contains("unreachable"));
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "sys", feature = "compiler"))]
+#[cfg_attr(target_env = "musl", ignore)]
+fn detached_mmapped_module_retains_trap_frame_metadata() -> Result<(), String> {
+    let compiler_store = Store::default();
+    let compiled = Module::new(
+        &compiler_store,
+        r#"(module $detached_frames
+            (func $inner (unreachable))
+            (func (export "run") (call $inner))
+        )"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let serialized = compiled.serialize().map_err(|error| error.to_string())?;
+
+    let engine = Engine::headless();
+    let detached =
+        unsafe { engine.deserialize_from_mmapped_buffer_detached(mapped_artifact(&serialized)?) }
+            .map_err(|error| error.to_string())?;
+
+    let mut store = Store::new(engine);
+    let instance =
+        Instance::new(&mut store, &detached, &imports! {}).map_err(|error| error.to_string())?;
+    let run = instance
+        .exports
+        .get_typed_function::<(), ()>(&store, "run")
+        .map_err(|error| error.to_string())?;
+    let error = run
+        .call(&mut store)
+        .expect_err("the detached module must trap");
+    let trace = error.trace();
+
+    assert_eq!(
+        trace.len(),
+        2,
+        "detached trap metadata must retain both frames"
+    );
+    assert_eq!(trace[0].module_name(), "detached_frames");
+    assert_eq!(trace[0].func_index(), 0);
+    assert_eq!(trace[0].function_name(), Some("inner"));
+    assert_eq!(trace[1].module_name(), "detached_frames");
+    assert_eq!(trace[1].func_index(), 1);
+    assert_eq!(trace[1].function_name(), None);
+    assert!(error.message().contains("unreachable"));
 
     Ok(())
 }

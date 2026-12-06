@@ -45,9 +45,11 @@ pub fn stack_checkpoint<M: MemorySize>(
     // Perform the unwind action
     unwind::<M, _>(ctx, move |mut ctx, mut memory_stack, rewind_stack| {
         // Grab all the globals and serialize them
-        let store_data = crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut())
-            .serialize()
-            .unwrap();
+        let snapshot = match crate::utils::store::capture_store_snapshot(&mut ctx.as_store_mut()) {
+            Ok(snapshot) => snapshot,
+            Err(err) => return OnCalledAction::Trap(Box::new(WasiError::from(err))),
+        };
+        let store_data = snapshot.serialize().unwrap();
         let env = ctx.data();
         let store_data = Bytes::from(store_data);
 

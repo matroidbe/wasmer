@@ -49,6 +49,7 @@ impl Module {
         unsafe { Self::from_binary_unchecked(engine, binary) }
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn from_binary_with_progress(
         engine: &impl AsEngineRef,
         binary: &[u8],
@@ -62,6 +63,15 @@ impl Module {
             .as_sys()
             .compile_with_progress(binary, Some(callback))?;
         Ok(Self::from_artifact(artifact))
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    pub(crate) fn from_binary_with_progress(
+        engine: &impl AsEngineRef,
+        binary: &[u8],
+        _callback: CompilationProgressCallback,
+    ) -> Result<Self, CompileError> {
+        Self::from_binary(engine, binary)
     }
 
     pub(crate) unsafe fn from_binary_unchecked(

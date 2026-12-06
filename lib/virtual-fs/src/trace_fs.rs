@@ -83,6 +83,14 @@ where
         self.0.remove_file(path)
     }
 
+    #[tracing::instrument(level = "trace", skip(self), err)]
+    fn open_dir(
+        &self,
+        path: &std::path::Path,
+    ) -> crate::Result<Box<dyn crate::VirtualDirectory + Send + Sync>> {
+        self.0.open_dir(path)
+    }
+
     #[tracing::instrument(level = "trace", skip(self))]
     fn new_open_options(&self) -> crate::OpenOptions<'_> {
         crate::OpenOptions::new(self)

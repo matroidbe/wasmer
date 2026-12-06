@@ -15,6 +15,9 @@
 //! [WASI plugin example](https://github.com/wasmerio/wasmer/blob/main/examples/plugin.rs)
 //! for an example of how to extend WASI using the WASI FS API.
 
+/// The exact `wasmer-wasix` crate version used by this runtime.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[cfg(all(
     not(feature = "sys"),
     not(feature = "js"),
@@ -65,7 +68,7 @@ mod state;
 mod syscalls;
 mod utils;
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 #[allow(unused_imports)]
 use bytes::{Bytes, BytesMut};
@@ -77,7 +80,7 @@ pub use wasmer_wasix_types;
 
 use wasmer::{
     AsStoreMut, Exports, FunctionEnv, Imports, Memory32, MemoryAccessError, MemorySize,
-    RuntimeError, imports, namespace,
+    RuntimeError, imports,
 };
 
 pub use virtual_fs;
@@ -92,6 +95,28 @@ pub use virtual_net::{
 };
 use wasmer_wasix_types::wasi::{Errno, ExitCode};
 
+/// Product-specific host ABI for PostgreSQL postmaster capabilities that are
+/// not part of portable WASIX.
+pub const OLIPHAUNT_POSTMASTER_V1_NAMESPACE: &str = "oliphaunt_postmaster_v1";
+
+type RequiredImports<'a> = HashSet<(&'a str, &'a str)>;
+
+macro_rules! namespace_for_required_imports {
+    ($required:expr, $namespace:expr; $( $import_name:expr => $import_item:expr ),* $(,)?) => {{
+        let mut namespace = Exports::new();
+
+        $(
+            if $required.map_or(true, |required| {
+                required.contains(&($namespace, $import_name))
+            }) {
+                namespace.insert($import_name, $import_item);
+            }
+        )*
+
+        namespace
+    }};
+}
+
 pub use crate::{
     fs::{Fd, VIRTUAL_ROOT_FD, WasiFs, WasiInodes, default_fs_backing},
     os::{
@@ -99,21 +124,33 @@ pub use crate::{
         command::{BuiltinCommand, VirtualCommand},
         task::{
             control_plane::WasiControlPlane,
-            process::{WasiProcess, WasiProcessId},
+            process::{WasiProcess, WasiProcessExecutionGuard, WasiProcessId},
             thread::{WasiThread, WasiThreadError, WasiThreadHandle, WasiThreadId},
         },
     },
     rewind::*,
-    runtime::{PluggableRuntime, Runtime, task_manager::VirtualTaskManager},
+    runtime::{PluggableRuntime, ResourceLimits, Runtime, task_manager::VirtualTaskManager},
     state::{
-        ALL_RIGHTS, WasiEnv, WasiEnvBuilder, WasiEnvInit, WasiFunctionEnv,
-        WasiModuleInstanceHandles, WasiModuleTreeHandles, WasiStateCreationError,
+        ALL_RIGHTS, DETERMINISTIC_START_ANALYZER_POLICY, DETERMINISTIC_START_GLOBAL_EFFECTS,
+        DETERMINISTIC_START_MEMORY_EFFECTS, DETERMINISTIC_START_MEMORY_READS,
+        DETERMINISTIC_START_PROOF_SCHEMA, DETERMINISTIC_START_TABLE_EFFECTS,
+        DeterministicStartProof, IntrinsicFileImmutability, PREINITIALIZED_MEMORY_IMAGE_ALIGNMENT,
+        PREINITIALIZED_MEMORY_IMAGE_PHASE, PreinitializedMemoryImage,
+        PreinitializedMemoryImageBacking, PreinitializedMemoryImageCapture,
+        PreinitializedMemoryImageHandle, PreinitializedMemoryImageLoadAudit,
+        PreinitializedMemoryImageLoader, PreinitializedMemoryImageMetadata,
+        PreinitializedMemoryImageMode, PreinitializedMemoryImageRuntimeAudit, WasiEnv,
+        WasiEnvBuilder, WasiEnvInit, WasiFunctionEnv, WasiModuleInstanceHandles,
+        WasiModuleTreeHandles, WasiStateCreationError, intrinsic_file_immutability,
     },
     syscalls::{journal::wait_for_snapshot, rewind, rewind_ext, types, unwind},
     utils::is_wasix_module,
     utils::{
         WasiVersion, get_wasi_version, get_wasi_versions, is_wasi_module,
-        store::{StoreSnapshot, capture_store_snapshot, restore_store_snapshot},
+        store::{
+            StoreSnapshot, StoreSnapshotCaptureError, capture_store_snapshot,
+            restore_store_snapshot,
+        },
     },
 };
 
@@ -131,6 +168,8 @@ pub enum WasiError {
     UnknownWasiVersion,
     #[error("Dynamically-linked symbol not found or has bad type: {0}")]
     DlSymbolResolutionFailed(String),
+    #[error("failed to capture WASIX store snapshot: {0}")]
+    StoreSnapshot(#[from] StoreSnapshotCaptureError),
 }
 
 pub type WasiResult<T> = Result<Result<T, Errno>, WasiError>;
@@ -332,6 +371,14 @@ pub struct WasiVFork {
     /// Handle of the thread we have forked (dropping this handle
     /// will signal that the thread is dead)
     pub handle: WasiThreadHandle,
+
+    /// Keeps the suspended parent non-reapable even if the child crosses a
+    /// deep-sleep TaskWasm boundary before returning control.
+    pub(crate) parent_execution: WasiProcessExecutionGuard,
+
+    /// Owns execution admission for the child while it runs in-place inside
+    /// the parent's Wasmer instance, before exec creates a successor task.
+    pub(crate) child_execution: WasiProcessExecutionGuard,
 }
 
 #[derive(Debug, Clone)]
@@ -350,6 +397,8 @@ impl Clone for WasiVFork {
             asyncify: self.asyncify.clone(),
             env: Box::new(self.env.as_ref().clone()),
             handle: self.handle.clone(),
+            parent_execution: self.parent_execution.clone(),
+            child_execution: self.child_execution.clone(),
         }
     }
 }
@@ -370,7 +419,7 @@ pub fn generate_import_object_from_env(
         WasiVersion::Wasix64v1 => generate_import_object_wasix64_v1(store, ctx),
     };
 
-    let exports_wasi_generic = wasi_exports_generic(store, ctx);
+    let exports_wasi_generic = wasi_exports_generic(store, ctx, None);
 
     let imports_wasi_generic = imports! {
         "wasi" => exports_wasi_generic,
@@ -378,20 +427,49 @@ pub fn generate_import_object_from_env(
 
     imports.extend(&imports_wasi_generic);
 
+    // Explicit-version callers do not provide the module's import set, so
+    // register the small product ABI unfiltered. The main/dylink paths below
+    // still materialize only imports actually requested by each module.
+    let exports_oliphaunt_postmaster = oliphaunt_postmaster_exports(store, ctx, None);
+    let imports_oliphaunt_postmaster = imports! {
+        OLIPHAUNT_POSTMASTER_V1_NAMESPACE => exports_oliphaunt_postmaster,
+    };
+    imports.extend(&imports_oliphaunt_postmaster);
+
     imports
 }
 
-fn wasi_exports_generic(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>) -> Exports {
+fn oliphaunt_postmaster_exports(
+    mut store: &mut impl AsStoreMut,
+    env: &FunctionEnv<WasiEnv>,
+    required: Option<&RequiredImports<'_>>,
+) -> Exports {
     use syscalls::*;
-    let namespace = namespace! {
+
+    namespace_for_required_imports! { required, OLIPHAUNT_POSTMASTER_V1_NAMESPACE;
+        "fd_sync_range" => Function::new_typed_with_env(&mut store, env, fd_sync_range),
+    }
+}
+
+fn wasi_exports_generic(
+    mut store: &mut impl AsStoreMut,
+    env: &FunctionEnv<WasiEnv>,
+    required: Option<&RequiredImports<'_>>,
+) -> Exports {
+    use syscalls::*;
+    let namespace = namespace_for_required_imports! { required, "wasi";
         "thread-spawn" => Function::new_typed_with_env(&mut store, env, thread_spawn::<Memory32>),
     };
     namespace
 }
 
-fn wasi_unstable_exports(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>) -> Exports {
+fn wasi_unstable_exports(
+    mut store: &mut impl AsStoreMut,
+    env: &FunctionEnv<WasiEnv>,
+    required: Option<&RequiredImports<'_>>,
+) -> Exports {
     use syscalls::*;
-    let namespace = namespace! {
+    let namespace = namespace_for_required_imports! { required, "wasi_unstable";
         "args_get" => Function::new_typed_with_env(&mut store, env, args_get::<Memory32>),
         "args_sizes_get" => Function::new_typed_with_env(&mut store, env, args_sizes_get::<Memory32>),
         "clock_res_get" => Function::new_typed_with_env(&mut store, env, clock_res_get::<Memory32>),
@@ -445,9 +523,10 @@ fn wasi_unstable_exports(mut store: &mut impl AsStoreMut, env: &FunctionEnv<Wasi
 fn wasi_snapshot_preview1_exports(
     mut store: &mut impl AsStoreMut,
     env: &FunctionEnv<WasiEnv>,
+    required: Option<&RequiredImports<'_>>,
 ) -> Exports {
     use syscalls::*;
-    let namespace = namespace! {
+    let namespace = namespace_for_required_imports! { required, "wasi_snapshot_preview1";
         "args_get" => Function::new_typed_with_env(&mut store, env, args_get::<Memory32>),
         "args_sizes_get" => Function::new_typed_with_env(&mut store, env, args_sizes_get::<Memory32>),
         "clock_res_get" => Function::new_typed_with_env(&mut store, env, clock_res_get::<Memory32>),
@@ -499,11 +578,15 @@ fn wasi_snapshot_preview1_exports(
     namespace
 }
 
-fn wasix_exports_32(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>) -> Exports {
+fn wasix_exports_32(
+    mut store: &mut impl AsStoreMut,
+    env: &FunctionEnv<WasiEnv>,
+    required: Option<&RequiredImports<'_>>,
+) -> Exports {
     let engine_supports_async = store.as_store_ref().engine().supports_async();
 
     use syscalls::*;
-    let namespace = namespace! {
+    let namespace = namespace_for_required_imports! { required, "wasix_32v1";
         "args_get" => Function::new_typed_with_env(&mut store, env, args_get::<Memory32>),
         "args_sizes_get" => Function::new_typed_with_env(&mut store, env, args_sizes_get::<Memory32>),
         "call_dynamic" => Function::new_typed_with_env(&mut store, env, call_dynamic::<Memory32>),
@@ -576,10 +659,14 @@ fn wasix_exports_32(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>)
         "proc_spawn2" => Function::new_typed_with_env(&mut store, env, proc_spawn2::<Memory32>),
         "proc_id" => Function::new_typed_with_env(&mut store, env, proc_id::<Memory32>),
         "proc_parent" => Function::new_typed_with_env(&mut store, env, proc_parent::<Memory32>),
+        "proc_rlimit_get" => Function::new_typed_with_env(&mut store, env, proc_rlimit_get::<Memory32>),
         "random_get" => Function::new_typed_with_env(&mut store, env, random_get::<Memory32>),
         "tty_get" => Function::new_typed_with_env(&mut store, env, tty_get::<Memory32>),
         "tty_set" => Function::new_typed_with_env(&mut store, env, tty_set::<Memory32>),
         "getcwd" => Function::new_typed_with_env(&mut store, env, getcwd::<Memory32>),
+        "mem_mmap" => Function::new_typed_with_env(&mut store, env, mem_mmap::<Memory32>),
+        "mem_munmap" => Function::new_typed_with_env(&mut store, env, mem_munmap::<Memory32>),
+        "mem_msync" => Function::new_typed_with_env(&mut store, env, mem_msync::<Memory32>),
         "chdir" => Function::new_typed_with_env(&mut store, env, chdir::<Memory32>),
         "dl_invalid_handle" => Function::new_typed_with_env(&mut store, env, dl_invalid_handle),
         "dlopen" => Function::new_typed_with_env(&mut store, env, dlopen::<Memory32>),
@@ -646,11 +733,15 @@ fn wasix_exports_32(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>)
     namespace
 }
 
-fn wasix_exports_64(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>) -> Exports {
+fn wasix_exports_64(
+    mut store: &mut impl AsStoreMut,
+    env: &FunctionEnv<WasiEnv>,
+    required: Option<&RequiredImports<'_>>,
+) -> Exports {
     let engine_supports_async = store.as_store_ref().engine().supports_async();
 
     use syscalls::*;
-    let namespace = namespace! {
+    let namespace = namespace_for_required_imports! { required, "wasix_64v1";
         "args_get" => Function::new_typed_with_env(&mut store, env, args_get::<Memory64>),
         "args_sizes_get" => Function::new_typed_with_env(&mut store, env, args_sizes_get::<Memory64>),
         "call_dynamic" => Function::new_typed_with_env(&mut store, env, call_dynamic::<Memory64>),
@@ -723,10 +814,14 @@ fn wasix_exports_64(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>)
         "proc_spawn2" => Function::new_typed_with_env(&mut store, env, proc_spawn2::<Memory64>),
         "proc_id" => Function::new_typed_with_env(&mut store, env, proc_id::<Memory64>),
         "proc_parent" => Function::new_typed_with_env(&mut store, env, proc_parent::<Memory64>),
+        "proc_rlimit_get" => Function::new_typed_with_env(&mut store, env, proc_rlimit_get::<Memory64>),
         "random_get" => Function::new_typed_with_env(&mut store, env, random_get::<Memory64>),
         "tty_get" => Function::new_typed_with_env(&mut store, env, tty_get::<Memory64>),
         "tty_set" => Function::new_typed_with_env(&mut store, env, tty_set::<Memory64>),
         "getcwd" => Function::new_typed_with_env(&mut store, env, getcwd::<Memory64>),
+        "mem_mmap" => Function::new_typed_with_env(&mut store, env, mem_mmap::<Memory64>),
+        "mem_munmap" => Function::new_typed_with_env(&mut store, env, mem_munmap::<Memory64>),
+        "mem_msync" => Function::new_typed_with_env(&mut store, env, mem_msync::<Memory64>),
         "chdir" => Function::new_typed_with_env(&mut store, env, chdir::<Memory64>),
         "dl_invalid_handle" => Function::new_typed_with_env(&mut store, env, dl_invalid_handle),
         "dlopen" => Function::new_typed_with_env(&mut store, env, dlopen::<Memory64>),
@@ -796,15 +891,23 @@ fn wasix_exports_64(mut store: &mut impl AsStoreMut, env: &FunctionEnv<WasiEnv>)
 // TODO: split function into two variants, one for JS and one for sys.
 // (this will make code less messy)
 fn import_object_for_all_wasi_versions(
-    _module: &wasmer::Module,
+    module: &wasmer::Module,
     store: &mut impl AsStoreMut,
     env: &FunctionEnv<WasiEnv>,
 ) -> Imports {
-    let exports_wasi_generic = wasi_exports_generic(store, env);
-    let exports_wasi_unstable = wasi_unstable_exports(store, env);
-    let exports_wasi_snapshot_preview1 = wasi_snapshot_preview1_exports(store, env);
-    let exports_wasix_32v1 = wasix_exports_32(store, env);
-    let exports_wasix_64v1 = wasix_exports_64(store, env);
+    let required: RequiredImports<'_> = module
+        .info()
+        .imports
+        .keys()
+        .map(|import| (import.module.as_str(), import.field.as_str()))
+        .collect();
+    let required = Some(&required);
+    let exports_wasi_generic = wasi_exports_generic(store, env, required);
+    let exports_wasi_unstable = wasi_unstable_exports(store, env, required);
+    let exports_wasi_snapshot_preview1 = wasi_snapshot_preview1_exports(store, env, required);
+    let exports_wasix_32v1 = wasix_exports_32(store, env, required);
+    let exports_wasix_64v1 = wasix_exports_64(store, env, required);
+    let exports_oliphaunt_postmaster = oliphaunt_postmaster_exports(store, env, required);
 
     // Allowed due to JS feature flag complications.
     #[allow(unused_mut)]
@@ -814,9 +917,166 @@ fn import_object_for_all_wasi_versions(
         "wasi_snapshot_preview1" => exports_wasi_snapshot_preview1,
         "wasix_32v1" => exports_wasix_32v1,
         "wasix_64v1" => exports_wasix_64v1,
+        OLIPHAUNT_POSTMASTER_V1_NAMESPACE => exports_oliphaunt_postmaster,
     };
 
     imports
+}
+
+#[cfg(test)]
+mod required_import_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_namespace_only_materializes_exact_module_imports() {
+        fn retained() {}
+        fn must_not_materialize() -> wasmer::Function {
+            panic!("filtered import expression was evaluated")
+        }
+
+        let required = RequiredImports::from([("wasix_32v1", "retained")]);
+        let mut store = wasmer::Store::default();
+        let exports = namespace_for_required_imports! {
+            Some(&required), "wasix_32v1";
+            "retained" => wasmer::Function::new_typed(&mut store, retained),
+            "wrong-name" => must_not_materialize(),
+        };
+
+        assert_eq!(exports.len(), 1);
+        assert!(exports.get_function("retained").is_ok());
+        assert!(exports.get_function("wrong-name").is_err());
+    }
+
+    #[test]
+    fn filtered_namespace_distinguishes_equal_names_in_other_abis() {
+        fn must_not_materialize() -> wasmer::Function {
+            panic!("an import from another ABI namespace was materialized")
+        }
+
+        let required = RequiredImports::from([("wasi_snapshot_preview1", "fd_read")]);
+        let exports = namespace_for_required_imports! {
+            Some(&required), "wasix_32v1";
+            "fd_read" => must_not_materialize(),
+        };
+
+        assert!(exports.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oliphaunt_postmaster_fd_sync_range_has_exact_versioned_abi() {
+        use wasmer::{FunctionType, Type};
+
+        let engine = wasmer::Engine::default();
+        let mut store = wasmer::Store::new(engine.clone());
+        let func_env = WasiEnv::builder("fd-sync-range-abi-test")
+            .engine(engine)
+            .finalize(&mut store)
+            .unwrap();
+        let required =
+            RequiredImports::from([(OLIPHAUNT_POSTMASTER_V1_NAMESPACE, "fd_sync_range")]);
+        let exports = oliphaunt_postmaster_exports(&mut store, &func_env.env, Some(&required));
+        let function = exports.get_function("fd_sync_range").unwrap();
+
+        assert_eq!(
+            function.ty(&store),
+            FunctionType::new([Type::I32, Type::I64, Type::I64, Type::I32], [Type::I32])
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_wasi_import_object_includes_versioned_postmaster_namespace() {
+        let engine = wasmer::Engine::default();
+        let mut store = wasmer::Store::new(engine.clone());
+        let func_env = WasiEnv::builder("fd-sync-range-import-test")
+            .engine(engine)
+            .finalize(&mut store)
+            .unwrap();
+        let imports =
+            generate_import_object_from_env(&mut store, &func_env.env, WasiVersion::Wasix32v1);
+        let exports = imports
+            .get_namespace_exports(OLIPHAUNT_POSTMASTER_V1_NAMESPACE)
+            .unwrap();
+
+        assert_eq!(exports.len(), 1);
+        assert!(exports.get_function("fd_sync_range").is_ok());
+    }
+
+    #[cfg(feature = "sys")]
+    fn dynamic_mem_mmap_test_instance() -> (wasmer::Store, wasmer::Instance, WasiFunctionEnv) {
+        use wasmer::sys::{BaseTunables, NativeEngineExt};
+        use wasmer::{Module, Pages};
+
+        let mut engine = wasmer::Engine::default();
+        engine.set_tunables(BaseTunables {
+            static_memory_bound: Pages(0),
+            static_memory_offset_guard_size: 0,
+            dynamic_memory_offset_guard_size: 0,
+        });
+        let mut store = wasmer::Store::new(engine.clone());
+        let module = Module::new(
+            &engine,
+            br#"(module
+                (import "wasix_32v1" "mem_mmap"
+                    (func $mem_mmap
+                        (param i32 i32 i32 i32 i32 i64 i32)
+                        (result i32)))
+                (memory (export "memory") 1 2)
+                (func (export "map") (param $prot i32) (result i32)
+                    i32.const 0
+                    i32.const 4096
+                    local.get $prot
+                    i32.const 1
+                    i32.const -1
+                    i64.const 0
+                    i32.const 16
+                    call $mem_mmap))"#,
+        )
+        .unwrap();
+        let (instance, env) = WasiEnv::builder("direct-mem-mmap-test")
+            .engine(engine)
+            .instantiate(module, &mut store)
+            .unwrap();
+        (store, instance, env)
+    }
+
+    #[cfg(feature = "sys")]
+    #[tokio::test]
+    async fn direct_mem_mmap_import_rejects_weaker_protection_contracts() {
+        let (mut store, instance, _env) = dynamic_mem_mmap_test_instance();
+        let map = instance
+            .exports
+            .get_typed_function::<i32, i32>(&store, "map")
+            .unwrap();
+
+        assert_eq!(
+            map.call(&mut store, 0x01).unwrap(),
+            wasmer_wasix_types::wasi::Errno::Inval as i32
+        );
+        assert_eq!(
+            map.call(&mut store, 0x02).unwrap(),
+            wasmer_wasix_types::wasi::Errno::Inval as i32
+        );
+    }
+
+    #[cfg(feature = "sys")]
+    #[tokio::test]
+    async fn unsupported_persistent_remap_rejects_before_grow_or_state_publication() {
+        let (mut store, instance, env) = dynamic_mem_mmap_test_instance();
+        let memory = instance.exports.get_memory("memory").unwrap();
+        let map = instance
+            .exports
+            .get_typed_function::<i32, i32>(&store, "map")
+            .unwrap();
+        let size_before = memory.size(&store);
+
+        assert!(!memory.supports_persistent_shared_fixed_remap(&store));
+        assert_eq!(
+            map.call(&mut store, 0x01 | 0x02).unwrap(),
+            wasmer_wasix_types::wasi::Errno::Notsup as i32
+        );
+        assert_eq!(memory.size(&store), size_before);
+        assert!(env.data(&store).state.shared_memory_mappings().is_empty());
+    }
 }
 
 /// Combines a state generating function with the import list for legacy WASI
@@ -824,7 +1084,7 @@ fn generate_import_object_snapshot0(
     store: &mut impl AsStoreMut,
     env: &FunctionEnv<WasiEnv>,
 ) -> Imports {
-    let exports_unstable = wasi_unstable_exports(store, env);
+    let exports_unstable = wasi_unstable_exports(store, env, None);
     imports! {
         "wasi_unstable" => exports_unstable
     }
@@ -834,7 +1094,7 @@ fn generate_import_object_snapshot1(
     store: &mut impl AsStoreMut,
     env: &FunctionEnv<WasiEnv>,
 ) -> Imports {
-    let exports_wasi_snapshot_preview1 = wasi_snapshot_preview1_exports(store, env);
+    let exports_wasi_snapshot_preview1 = wasi_snapshot_preview1_exports(store, env, None);
     imports! {
         "wasi_snapshot_preview1" => exports_wasi_snapshot_preview1
     }
@@ -845,7 +1105,7 @@ fn generate_import_object_wasix32_v1(
     store: &mut impl AsStoreMut,
     env: &FunctionEnv<WasiEnv>,
 ) -> Imports {
-    let exports_wasix_32v1 = wasix_exports_32(store, env);
+    let exports_wasix_32v1 = wasix_exports_32(store, env, None);
     imports! {
         "wasix_32v1" => exports_wasix_32v1
     }
@@ -855,7 +1115,7 @@ fn generate_import_object_wasix64_v1(
     store: &mut impl AsStoreMut,
     env: &FunctionEnv<WasiEnv>,
 ) -> Imports {
-    let exports_wasix_64v1 = wasix_exports_64(store, env);
+    let exports_wasix_64v1 = wasix_exports_64(store, env, None);
     imports! {
         "wasix_64v1" => exports_wasix_64v1
     }

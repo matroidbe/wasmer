@@ -87,23 +87,69 @@ pub fn get_stack_size() -> usize {
     DEFAULT_STACK_SIZE.load(Ordering::Relaxed)
 }
 
-/// Pool of pre-allocated coroutine stacks to avoid repeated mmap syscalls.
+/// Cross-thread overflow pool for pre-allocated coroutine stacks.
+///
+/// The common same-thread path is served from [`TLS_STACK`] without queue
+/// atomics. Nested calls and thread handoff fall back to this pool.
 static STACK_POOL: LazyLock<crossbeam_queue::SegQueue<DefaultStack>> =
     LazyLock::new(crossbeam_queue::SegQueue::new);
+
+/// One ready-to-use coroutine stack retained by each host thread that calls
+/// Wasm. A thread-exit destructor returns the mapping to the cross-thread pool
+/// so it remains reusable rather than leaking with the thread.
+struct StackCache(Cell<Option<DefaultStack>>);
+
+impl Drop for StackCache {
+    fn drop(&mut self) {
+        if let Some(stack) = self.0.take() {
+            STACK_POOL.push(stack);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_STACK: StackCache = const { StackCache(Cell::new(None)) };
+}
+
+/// Acquires a sufficiently large stack, preferring the atomic-free TLS slot.
+fn acquire_stack(min_size: usize) -> DefaultStack {
+    if let Some(stack) = TLS_STACK.with(|cache| cache.0.take()) {
+        if stack.size() >= min_size {
+            return stack;
+        }
+        // A stack-size increase makes the old mapping unusable. Drop it
+        // instead of circulating it through the overflow pool.
+        drop(stack);
+    }
+
+    STACK_POOL
+        .pop()
+        .filter(|stack| stack.size() >= min_size)
+        .unwrap_or_else(|| DefaultStack::new(min_size).unwrap())
+}
+
+/// Returns a stack to the atomic-free TLS slot. Re-entrant execution can leave
+/// that slot occupied; in that case, move the displaced stack to the shared
+/// overflow pool.
+fn release_stack(stack: DefaultStack) {
+    if let Some(displaced) = TLS_STACK.with(|cache| cache.0.replace(Some(stack))) {
+        STACK_POOL.push(displaced);
+    }
+}
 
 /// Drains the coroutine stack pool at the moment it runs.
 ///
 /// This is intended to be called before retrying with a larger stack size so
 /// that the pool does not keep serving cached undersized stacks.
 ///
-/// Note that `STACK_POOL` is a global, concurrently used queue. Other threads
-/// may push stacks back into the pool (for example, when their Wasm execution
-/// finishes) while or after this function is running. As a result, this
-/// function provides only a best-effort drain of the pool: there is no
-/// guarantee that no undersized stacks exist immediately after it returns
-/// unless the caller ensures, via external synchronization, that no other
-/// Wasm executions can return stacks to the pool while this function runs.
+/// Note that the pool is global and each Wasm-calling thread can retain one
+/// private stack. Other threads may return stacks while or after this function
+/// runs, and their TLS slots cannot be drained here. This therefore remains a
+/// best-effort operation unless the caller externally quiesces Wasm execution.
+/// The calling thread's TLS slot is drained.
 pub fn drain_stack_pool() {
+    // Drop rather than re-pool the local mapping; the queue is drained next.
+    TLS_STACK.with(|cache| cache.0.set(None));
     while STACK_POOL.pop().is_some() {}
 }
 
@@ -1047,17 +1093,11 @@ fn on_wasm_stack<F: FnOnce() -> T + 'static, T: 'static>(
     trap_handler: Option<*const TrapHandlerFn<'static>>,
     f: F,
 ) -> Result<T, UnwindReason> {
-    // Reuse a cached stack from the pool if it is large enough, otherwise
-    // allocate a fresh one. The size check prevents using undersized stacks
-    // that were returned by threads still running at the old size after
-    // `drain_stack_pool()` was called. `base() - limit()` is the full mmap
-    // region (including guard page), which is always >= the requested size
-    // for stacks allocated with that size.
-    let stack = STACK_POOL
-        .pop()
-        .filter(|s| s.size() >= stack_size)
-        .unwrap_or_else(|| DefaultStack::new(stack_size).unwrap());
-    let mut stack = scopeguard::guard(stack, |stack| STACK_POOL.push(stack));
+    // Same-thread calls reuse the TLS mapping without touching the global
+    // queue. Nested calls and first use on a thread fall back to the overflow
+    // pool or a fresh mapping. Both cache levels reject undersized stacks.
+    let stack = acquire_stack(stack_size);
+    let mut stack = scopeguard::guard(stack, release_stack);
 
     // Create a coroutine with a new stack to run the function on.
     let coro = ScopedCoroutine::with_stack(&mut *stack, move |yielder, ()| {
@@ -1269,6 +1309,10 @@ mod tests {
         }
     }
 
+    fn clear_tls_stack() {
+        TLS_STACK.with(|cache| cache.0.set(None));
+    }
+
     #[test]
     fn max_stack_size_is_100mb() {
         assert_eq!(MAX_STACK_SIZE, ByteSize::mib(100).as_u64() as usize);
@@ -1378,14 +1422,100 @@ mod tests {
         let result = on_wasm_stack(big_size, None, || 42);
 
         assert_eq!(result.ok().expect("on_wasm_stack should succeed"), 42);
-        // The undersized stack was discarded; the pool should now contain
-        // the correctly-sized stack that was allocated for this call.
-        let returned = STACK_POOL
-            .pop()
-            .expect("stack should have been returned to pool");
+        // The undersized stack was discarded; the correctly-sized mapping is
+        // now held in the calling thread's fast cache.
+        let returned = TLS_STACK
+            .with(|cache| cache.0.take())
+            .expect("stack should have been returned to the TLS cache");
         assert!(
             returned.size() >= big_size,
             "returned stack must be at least as large as the requested size"
         );
+        assert!(STACK_POOL.is_empty());
+    }
+
+    #[test]
+    fn tls_stack_reuses_mapping_without_global_queue() {
+        let _lock = GLOBAL_STATE.lock().unwrap();
+        let _restore = RestoreStackSize(get_stack_size());
+        drain_stack_pool();
+
+        let size = get_stack_size();
+        assert!(on_wasm_stack(size, None, || ()).is_ok());
+        let first_base = TLS_STACK.with(|cache| {
+            let stack = cache.0.take().expect("first call should populate TLS");
+            let base = stack.base().get();
+            cache.0.set(Some(stack));
+            base
+        });
+        assert!(STACK_POOL.is_empty());
+
+        assert!(on_wasm_stack(size, None, || ()).is_ok());
+        let second = TLS_STACK
+            .with(|cache| cache.0.take())
+            .expect("second call should return the stack to TLS");
+        assert_eq!(second.base().get(), first_base);
+        assert!(STACK_POOL.is_empty());
+    }
+
+    #[test]
+    fn drain_stack_pool_clears_calling_thread_tls() {
+        let _lock = GLOBAL_STATE.lock().unwrap();
+        drain_stack_pool();
+
+        assert!(on_wasm_stack(get_stack_size(), None, || ()).is_ok());
+        assert!(TLS_STACK.with(|cache| cache.0.take().is_some()));
+
+        // Re-populate TLS, then verify the public drain covers the caller's
+        // local fast slot as well as the shared queue.
+        assert!(on_wasm_stack(get_stack_size(), None, || ()).is_ok());
+        drain_stack_pool();
+        assert!(TLS_STACK.with(|cache| cache.0.take().is_none()));
+        assert!(STACK_POOL.is_empty());
+    }
+
+    #[test]
+    fn thread_exit_returns_tls_stack_to_global_pool() {
+        let _lock = GLOBAL_STATE.lock().unwrap();
+        drain_stack_pool();
+        clear_tls_stack();
+
+        let size = get_stack_size();
+        std::thread::spawn(move || {
+            assert!(on_wasm_stack(size, None, || ()).is_ok());
+            assert!(STACK_POOL.is_empty());
+        })
+        .join()
+        .unwrap();
+
+        let returned = STACK_POOL
+            .pop()
+            .expect("thread-exit TLS destructor should return the stack");
+        assert!(returned.size() >= size);
+        assert!(STACK_POOL.is_empty());
+    }
+
+    #[test]
+    fn reentrant_calls_keep_both_stacks_reusable() {
+        let _lock = GLOBAL_STATE.lock().unwrap();
+        let _restore = RestoreStackSize(get_stack_size());
+        drain_stack_pool();
+
+        let result = on_wasm_stack(get_stack_size(), None, || {
+            on_wasm_stack(get_stack_size(), None, || 42_u32)
+                .ok()
+                .expect("inner coroutine should complete")
+        });
+        assert_eq!(result.ok(), Some(42));
+
+        let local = TLS_STACK
+            .with(|cache| cache.0.take())
+            .expect("outer stack should return to TLS");
+        let overflow = STACK_POOL
+            .pop()
+            .expect("inner stack should remain in the overflow pool");
+        assert!(local.size() >= get_stack_size());
+        assert!(overflow.size() >= get_stack_size());
+        assert!(STACK_POOL.is_empty());
     }
 }

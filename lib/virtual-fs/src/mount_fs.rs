@@ -695,6 +695,22 @@ impl FileSystem for MountFileSystem {
         }
     }
 
+    fn open_dir(&self, path: &Path) -> Result<Box<dyn VirtualDirectory + Send + Sync>> {
+        let path = self.prepare_path(path)?;
+
+        if let Some(node) = self.exact_node(&path)
+            && node.fs.is_none()
+        {
+            // A synthetic mount-tree directory has no durable backing object.
+            return Err(FsError::Unsupported);
+        }
+
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.open_dir(&resolved.delegated_path),
+            None => Err(FsError::EntryNotFound),
+        }
+    }
+
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
@@ -988,6 +1004,8 @@ mod tests {
                 create: true,
                 append: false,
                 truncate: false,
+                sync: false,
+                data_sync: false,
             },
         )
         .unwrap();
@@ -1001,6 +1019,8 @@ mod tests {
                 create: true,
                 append: false,
                 truncate: false,
+                sync: false,
+                data_sync: false,
             },
         )
         .unwrap();

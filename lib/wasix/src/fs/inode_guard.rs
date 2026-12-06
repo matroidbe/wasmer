@@ -78,6 +78,26 @@ impl InodeValFilePollGuard {
             subscription,
         })
     }
+
+    pub(crate) fn poll_immediate_ready(&self) -> heapless::Vec<EpollType, POLL_GUARD_MAX_RET> {
+        let mut join = InodeValFilePollGuardJoin {
+            mode: self.mode.clone(),
+            fd: self.fd,
+            peb: self.peb,
+            subscription: self.subscription,
+        };
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut ret = heapless::Vec::new();
+
+        if let Poll::Ready(events) = Future::poll(Pin::new(&mut join), &mut cx) {
+            for (_, readiness) in events {
+                ret.push(readiness).ok();
+            }
+        }
+
+        ret
+    }
 }
 
 impl std::fmt::Debug for InodeValFilePollGuard {
@@ -165,7 +185,6 @@ impl Future for InodeValFilePollGuardJoin {
         let mut has_write = false;
         let mut has_close = false;
         let mut has_hangup = false;
-
         let mut ret = heapless::Vec::new();
         for in_event in iterate_poll_events(self.peb) {
             match in_event {

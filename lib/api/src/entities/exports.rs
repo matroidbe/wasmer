@@ -3,6 +3,7 @@ use crate::{Extern, Function, Global, Memory, Table, TypedFunction, WasmTypeList
 use indexmap::IndexMap;
 use std::fmt;
 use std::iter::{ExactSizeIterator, FromIterator};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// The `ExportError` can happen when trying to get a specific
@@ -60,7 +61,7 @@ pub enum ExportError {
 #[derive(Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "artifact-size", derive(loupe::MemoryUsage))]
 pub struct Exports {
-    map: IndexMap<String, Extern>,
+    map: Arc<IndexMap<String, Extern>>,
 }
 
 impl Exports {
@@ -72,7 +73,7 @@ impl Exports {
     /// Creates a new `Exports` with capacity `n`.
     pub fn with_capacity(n: usize) -> Self {
         Self {
-            map: IndexMap::with_capacity(n),
+            map: Arc::new(IndexMap::with_capacity(n)),
         }
     }
 
@@ -92,7 +93,7 @@ impl Exports {
         S: Into<String>,
         E: Into<Extern>,
     {
-        self.map.insert(name.into(), value.into());
+        Arc::make_mut(&mut self.map).insert(name.into(), value.into());
     }
 
     /// Get an export given a `name`.
@@ -256,7 +257,7 @@ where
 impl FromIterator<(String, Extern)> for Exports {
     fn from_iter<I: IntoIterator<Item = (String, Extern)>>(iter: I) -> Self {
         Self {
-            map: IndexMap::from_iter(iter),
+            map: Arc::new(IndexMap::from_iter(iter)),
         }
     }
 }
@@ -266,7 +267,9 @@ impl IntoIterator for Exports {
     type Item = (String, Extern);
 
     fn into_iter(self) -> Self::IntoIter {
-        self.map.into_iter()
+        Arc::try_unwrap(self.map)
+            .unwrap_or_else(|map| (*map).clone())
+            .into_iter()
     }
 }
 
@@ -276,6 +279,55 @@ impl<'a> IntoIterator for &'a Exports {
 
     fn into_iter(self) -> Self::IntoIter {
         self.map.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Store, Value};
+
+    #[test]
+    fn clone_shares_map_until_mutated() {
+        let mut store = Store::default();
+        let mut exports = Exports::new();
+        exports.insert("one", Global::new(&mut store, Value::I32(1)));
+
+        let mut cloned = exports.clone();
+        assert!(Arc::ptr_eq(&exports.map, &cloned.map));
+        assert_eq!(exports, cloned);
+
+        cloned.insert("two", Global::new(&mut store, Value::I32(2)));
+
+        assert!(!Arc::ptr_eq(&exports.map, &cloned.map));
+        assert_eq!(exports.len(), 1);
+        assert_eq!(cloned.len(), 2);
+        assert!(exports.get_extern("two").is_none());
+        assert!(cloned.get_extern("two").is_some());
+        assert_ne!(exports, cloned);
+    }
+
+    #[test]
+    fn consuming_iteration_owns_unique_and_shared_maps() {
+        let mut store = Store::default();
+        let mut unique = Exports::new();
+        unique.insert("one", Global::new(&mut store, Value::I32(1)));
+        let unique_names = unique.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(unique_names, ["one"]);
+
+        let mut original = Exports::new();
+        original.insert("one", Global::new(&mut store, Value::I32(1)));
+        original.insert("two", Global::new(&mut store, Value::I32(2)));
+        let shared = original.clone();
+        assert_eq!(Arc::strong_count(&original.map), 2);
+
+        let shared_names = shared.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+
+        assert_eq!(shared_names, ["one", "two"]);
+        assert_eq!(Arc::strong_count(&original.map), 1);
+        assert_eq!(original.len(), 2);
+        assert!(original.get_extern("one").is_some());
+        assert!(original.get_extern("two").is_some());
     }
 }
 

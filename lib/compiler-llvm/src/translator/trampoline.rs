@@ -358,6 +358,7 @@ impl FuncTrampoline {
             compact_unwind_section_indices,
             gcc_except_table_section_indices,
             data_dw_ref_personality_section_indices,
+            ..
         } = load_object_file(
             mem_buf_slice,
             &self.func_section,

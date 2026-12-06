@@ -9,7 +9,7 @@ use shared_buffer::OwnedBuffer;
 use std::any::Any;
 use std::ffi::OsString;
 use std::fmt;
-use std::io;
+use std::io::{self, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -85,6 +85,68 @@ pub trait ClonableVirtualFile: VirtualFile + Clone {}
 
 pub use ops::{copy_reference, copy_reference_ext, create_dir_all, walk};
 
+/// Backend-neutral file access advice.
+///
+/// These variants correspond one-for-one with the six defined WASI
+/// `advice` values. Backends must treat advice as a range-scoped hint; a
+/// backend that cannot preserve those semantics should return
+/// [`io::ErrorKind::Unsupported`] instead of approximating them with a
+/// process-wide or persistent cache policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAdvice {
+    Normal,
+    Sequential,
+    Random,
+    WillNeed,
+    DontNeed,
+    NoReuse,
+}
+
+/// Backend-neutral controls for range-scoped file writeback.
+///
+/// These bits intentionally mirror Linux `sync_file_range(2)`, but this type
+/// does not imply durability: writeback does not flush file metadata or a
+/// device's volatile write cache. Backends that cannot preserve these exact
+/// advisory semantics must report [`io::ErrorKind::Unsupported`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FileWritebackFlags(u8);
+
+impl FileWritebackFlags {
+    pub const WAIT_BEFORE: Self = Self(1);
+    pub const WRITE: Self = Self(2);
+    pub const WAIT_AFTER: Self = Self(4);
+
+    const VALID_BITS: u32 = Self::WAIT_BEFORE.bits() | Self::WRITE.bits() | Self::WAIT_AFTER.bits();
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits & !Self::VALID_BITS == 0 {
+            Some(Self(bits as u8))
+        } else {
+            None
+        }
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0 as u32
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.bits() & other.bits() == other.bits()
+    }
+}
+
+impl std::ops::BitOr for FileWritebackFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
 pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn readlink(&self, path: &Path) -> Result<PathBuf>;
     fn read_dir(&self, path: &Path) -> Result<ReadDir>;
@@ -100,6 +162,17 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     /// yet.
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata>;
     fn remove_file(&self, path: &Path) -> Result<()>;
+
+    /// Open a directory as a stable object that can be synchronized later.
+    ///
+    /// This is deliberately separate from [`FileOpener`]: a directory handle
+    /// must retain the identity of the opened directory across renames and
+    /// unlinks, while reopening a path at sync time can target a different
+    /// directory. Backends without a real directory-sync primitive must fail
+    /// closed instead of reporting a successful no-op.
+    fn open_dir(&self, _path: &Path) -> Result<Box<dyn VirtualDirectory + Send + Sync>> {
+        Err(FsError::Unsupported)
+    }
 
     fn new_open_options(&self) -> OpenOptions<'_>;
 }
@@ -157,8 +230,31 @@ where
         (**self).remove_file(path)
     }
 
+    fn open_dir(&self, path: &Path) -> Result<Box<dyn VirtualDirectory + Send + Sync>> {
+        (**self).open_dir(path)
+    }
+
     fn new_open_options(&self) -> OpenOptions<'_> {
         (**self).new_open_options()
+    }
+}
+
+/// An opened directory whose identity is independent of its current path.
+///
+/// Directory entries are metadata on POSIX filesystems, so both WASI
+/// `fd_sync` and `fd_datasync` use the full-directory sync operation exposed
+/// here. Implementations must not substitute a flush/no-op for durable sync.
+pub trait VirtualDirectory: fmt::Debug + Send + Sync + 'static {
+    fn sync_all_to_disk(&self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+    }
+
+    fn has_blocking_sync_all_to_disk(&self) -> bool {
+        false
+    }
+
+    fn sync_all_to_disk_blocking(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -178,6 +274,8 @@ pub struct OpenOptionsConfig {
     pub create: bool,
     pub append: bool,
     pub truncate: bool,
+    pub sync: bool,
+    pub data_sync: bool,
 }
 
 impl OpenOptionsConfig {
@@ -190,6 +288,8 @@ impl OpenOptionsConfig {
             create: parent_rights.create && self.create,
             append: parent_rights.append && self.append,
             truncate: parent_rights.truncate && self.truncate,
+            sync: self.sync,
+            data_sync: self.data_sync,
         }
     }
 
@@ -217,6 +317,14 @@ impl OpenOptionsConfig {
         self.truncate
     }
 
+    pub const fn sync(&self) -> bool {
+        self.sync
+    }
+
+    pub const fn data_sync(&self) -> bool {
+        self.data_sync
+    }
+
     /// Would a file opened with this [`OpenOptionsConfig`] change files on the
     /// filesystem.
     pub const fn would_mutate(&self) -> bool {
@@ -227,6 +335,8 @@ impl OpenOptionsConfig {
             create,
             append,
             truncate,
+            sync: _,
+            data_sync: _,
         } = *self;
         append || write || create || create_new || truncate
     }
@@ -254,6 +364,8 @@ impl<'a> OpenOptions<'a> {
                 create: false,
                 append: false,
                 truncate: false,
+                sync: false,
+                data_sync: false,
             },
         }
     }
@@ -323,6 +435,18 @@ impl<'a> OpenOptions<'a> {
         self
     }
 
+    /// Sets synchronous write-through semantics for file data and metadata.
+    pub fn sync(&mut self, sync: bool) -> &mut Self {
+        self.conf.sync = sync;
+        self
+    }
+
+    /// Sets synchronous write-through semantics for file data.
+    pub fn data_sync(&mut self, data_sync: bool) -> &mut Self {
+        self.conf.data_sync = data_sync;
+        self
+    }
+
     pub fn open<P: AsRef<Path>>(
         &mut self,
         path: P,
@@ -374,10 +498,280 @@ pub trait VirtualFile:
         None
     }
 
+    /// Returns whether this handle was opened with read access when the backend
+    /// can report that cheaply.
+    fn open_read(&self) -> Option<bool> {
+        None
+    }
+
+    /// Returns whether this handle was opened with write access when the backend
+    /// can report that cheaply.
+    fn open_write(&self) -> Option<bool> {
+        None
+    }
+
     /// Writes to this file using an mmap offset and reference
     /// (this method only works for mmap optimized file systems)
     fn write_from_mmap(&mut self, _offset: u64, _len: u64) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Advise the backing filesystem about access to one byte range.
+    ///
+    /// The default is deliberately unsupported: silently accepting advice
+    /// would prevent callers from distinguishing a real range-scoped hint
+    /// from a no-op.
+    fn advise(&self, _offset: u64, _len: u64, _advice: FileAdvice) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Initiate and/or wait for writeback of one file range.
+    ///
+    /// This is an advisory writeback operation, not a durability primitive.
+    /// In particular, callers must continue using data/full sync operations
+    /// wherever crash durability is required.
+    fn writeback_range(
+        &self,
+        _offset: u64,
+        _len: u64,
+        _flags: FileWritebackFlags,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking seek path.
+    ///
+    /// Runtime users can use this to avoid async scheduling overhead for host
+    /// regular files while preserving the async fallback for virtual files.
+    fn has_blocking_seek(&self) -> bool {
+        false
+    }
+
+    /// Seek using a backend-native blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_seek`] returns true.
+    fn seek_blocking(&mut self, _pos: SeekFrom) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking cursor-read path.
+    fn has_blocking_read(&self) -> bool {
+        false
+    }
+
+    /// Read from the current file cursor using a backend-native blocking
+    /// primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_read`] returns true.
+    fn read_blocking(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking positioned-read path.
+    fn has_blocking_read_at(&self) -> bool {
+        false
+    }
+
+    /// Read at a file offset using a backend-native blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_read_at`] returns true.
+    fn read_at_blocking(&mut self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking positioned-read path
+    /// that can be called through a shared reference.
+    ///
+    /// Backends should only return true when the operation does not mutate
+    /// backend cursor state and the backend is safe to use concurrently.
+    fn has_blocking_read_at_shared(&self) -> bool {
+        false
+    }
+
+    /// Read at a file offset through a shared reference using a backend-native
+    /// blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_read_at_shared`]
+    /// returns true.
+    fn read_at_blocking_shared(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking cursor-write path.
+    fn has_blocking_write(&self) -> bool {
+        false
+    }
+
+    /// Write at the current file cursor using a backend-native blocking
+    /// primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write`] returns true.
+    fn write_blocking(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Write at a file offset without changing the file cursor.
+    ///
+    /// File-system backends should override this when they have a native
+    /// positioned-write primitive. The fallback preserves POSIX `pwrite`
+    /// cursor semantics for backends that only expose seek/write.
+    fn write_at<'a>(&'a mut self, buf: &'a [u8], offset: u64) -> BoxFuture<'a, io::Result<usize>> {
+        Box::pin(async move {
+            let cursor = self.seek(SeekFrom::Current(0)).await?;
+            self.seek(SeekFrom::Start(offset)).await?;
+            let write_result = self.write(buf).await;
+            let restore_result = self.seek(SeekFrom::Start(cursor)).await;
+
+            match (write_result, restore_result) {
+                (Ok(written), Ok(_)) => Ok(written),
+                (Err(err), _) => Err(err),
+                (Ok(_), Err(err)) => Err(err),
+            }
+        })
+    }
+
+    /// Returns whether this file has a native blocking positioned-write path.
+    ///
+    /// Runtime users can use this to avoid async scheduling overhead for host
+    /// regular files while preserving the async fallback for virtual files.
+    fn has_blocking_write_at(&self) -> bool {
+        false
+    }
+
+    /// Write at a file offset using a backend-native blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write_at`] returns true.
+    fn write_at_blocking(&mut self, _buf: &[u8], _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking positioned-write path
+    /// that can be called through a shared reference.
+    ///
+    /// Backends should only return true when the operation does not mutate
+    /// backend cursor state and the backend is safe to use concurrently.
+    fn has_blocking_write_at_shared(&self) -> bool {
+        false
+    }
+
+    /// Write at a file offset through a shared reference using a backend-native
+    /// blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write_at_shared`]
+    /// returns true.
+    fn write_at_blocking_shared(&self, _buf: &[u8], _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking vectored
+    /// positioned-write path.
+    fn has_blocking_write_vectored_at(&self) -> bool {
+        false
+    }
+
+    /// Vectored write at a file offset using a backend-native blocking
+    /// primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write_vectored_at`]
+    /// returns true.
+    fn write_vectored_at_blocking(
+        &mut self,
+        _bufs: &[io::IoSlice<'_>],
+        _offset: u64,
+    ) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking vectored
+    /// positioned-write path that can be called through a shared reference.
+    fn has_blocking_write_vectored_at_shared(&self) -> bool {
+        false
+    }
+
+    /// Vectored write at a file offset through a shared reference using a
+    /// backend-native blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write_vectored_at_shared`]
+    /// returns true.
+    fn write_vectored_at_blocking_shared(
+        &self,
+        _bufs: &[io::IoSlice<'_>],
+        _offset: u64,
+    ) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking positioned zero-write
+    /// path.
+    fn has_blocking_write_zeroes_at(&self) -> bool {
+        false
+    }
+
+    /// Write zero bytes at a file offset using a backend-native blocking
+    /// primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write_zeroes_at`]
+    /// returns true.
+    fn write_zeroes_at_blocking(&mut self, _len: u64, _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking positioned zero-write
+    /// path that can be called through a shared reference.
+    fn has_blocking_write_zeroes_at_shared(&self) -> bool {
+        false
+    }
+
+    /// Write zero bytes at a file offset through a shared reference using a
+    /// backend-native blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_write_zeroes_at_shared`]
+    /// returns true.
+    fn write_zeroes_at_blocking_shared(&self, _len: u64, _offset: u64) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Synchronize file data to durable storage.
+    fn sync_data_to_disk(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { self.flush().await })
+    }
+
+    /// Synchronize file data and metadata to durable storage.
+    fn sync_all_to_disk(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move { self.flush().await })
+    }
+
+    /// Returns whether this file has a native blocking data-only sync path.
+    fn has_blocking_sync_data_to_disk(&self) -> bool {
+        false
+    }
+
+    /// Synchronize file data using a backend-native blocking primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_sync_data_to_disk`]
+    /// returns true.
+    fn sync_data_to_disk_blocking(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file has a native blocking full sync path.
+    fn has_blocking_sync_all_to_disk(&self) -> bool {
+        false
+    }
+
+    /// Synchronize file data and metadata using a backend-native blocking
+    /// primitive.
+    ///
+    /// Only call this when [`VirtualFile::has_blocking_sync_all_to_disk`]
+    /// returns true.
+    fn sync_all_to_disk_blocking(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Returns whether this file handle was opened with host-native
+    /// synchronous write-through semantics.
+    fn is_sync_on_write(&self, _sync_metadata: bool) -> bool {
+        false
     }
 
     /// This method will copy a file from a source to this destination where
@@ -763,5 +1157,55 @@ impl Iterator for ReadDir {
             return Some(Ok(v));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::{FileAdvice, FileWritebackFlags, NullFile, VirtualFile};
+
+    #[test]
+    fn virtual_file_advice_defaults_to_unsupported() {
+        let file = NullFile::default();
+        let error = file.advise(0, 4096, FileAdvice::WillNeed).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn virtual_file_shared_positioned_read_defaults_to_unsupported() {
+        let file = NullFile::default();
+        let mut buf = [0_u8; 1];
+
+        assert!(!file.has_blocking_read_at_shared());
+        let error = file.read_at_blocking_shared(&mut buf, 0).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn file_writeback_flags_preserve_the_linux_abi_bits() {
+        assert_eq!(FileWritebackFlags::WAIT_BEFORE.bits(), 1);
+        assert_eq!(FileWritebackFlags::WRITE.bits(), 2);
+        assert_eq!(FileWritebackFlags::WAIT_AFTER.bits(), 4);
+        assert_eq!(FileWritebackFlags::empty().bits(), 0);
+        assert_eq!(
+            (FileWritebackFlags::WAIT_BEFORE
+                | FileWritebackFlags::WRITE
+                | FileWritebackFlags::WAIT_AFTER)
+                .bits(),
+            7
+        );
+        assert!(FileWritebackFlags::from_bits(7).is_some());
+        assert!(FileWritebackFlags::from_bits(8).is_none());
+    }
+
+    #[test]
+    fn virtual_file_writeback_defaults_to_unsupported() {
+        let file = NullFile::default();
+        let error = file
+            .writeback_range(0, 4096, FileWritebackFlags::WRITE)
+            .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     }
 }

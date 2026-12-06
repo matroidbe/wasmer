@@ -44,6 +44,33 @@ impl Instance {
         Ok((instance, exports))
     }
 
+    /// Instantiates an instance while materializing only the named exports.
+    ///
+    /// The VM's complete `ModuleInfo::exports` remains authoritative and can
+    /// be queried later through [`Self::lookup_export`]. This is an internal
+    /// opt-in path for runtimes whose modules export very large symbol tables;
+    /// ordinary Wasmer instances stay eager.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn new_with_export_names(
+        store: &mut impl AsStoreMut,
+        module: &Module,
+        imports: &Imports,
+        export_names: &[&str],
+    ) -> Result<(Self, Exports), InstantiationError> {
+        let externs = imports
+            .imports_for_module(module)
+            .map_err(InstantiationError::Link)?;
+        let mut handle = module.as_sys().instantiate(store, &externs)?;
+        handle.unwrap_sys_mut().enable_deferred_export_cache();
+        let exports = Self::get_named_exports(store, handle.unwrap_sys_mut(), export_names);
+
+        let instance = Self {
+            _handle: StoreHandle::new(store.objects_mut().as_sys_mut(), handle.unwrap_sys()),
+        };
+
+        Ok((instance, exports))
+    }
+
     #[allow(clippy::result_large_err)]
     pub(crate) fn new_by_index(
         store: &mut impl AsStoreMut,
@@ -77,6 +104,34 @@ impl Instance {
                 (name, extern_)
             })
             .collect::<Exports>()
+    }
+
+    fn get_named_exports(
+        store: &mut impl AsStoreMut,
+        handle: &mut VMInstance,
+        export_names: &[&str],
+    ) -> Exports {
+        export_names
+            .iter()
+            .filter_map(|name| {
+                let export = handle.lookup(name)?;
+                let extern_ = Extern::from_vm_extern(store, crate::vm::VMExtern::Sys(export));
+                Some(((*name).to_string(), extern_))
+            })
+            .collect::<Exports>()
+    }
+
+    /// Looks up one export from the VM's complete module metadata, materializing
+    /// it on demand for deferred instances.
+    pub(crate) fn lookup_export(&self, store: &mut impl AsStoreMut, name: &str) -> Option<Extern> {
+        let export = self
+            ._handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .lookup(name)?;
+        Some(Extern::from_vm_extern(
+            store,
+            crate::vm::VMExtern::Sys(export),
+        ))
     }
 }
 

@@ -178,13 +178,17 @@ impl Compiler for LLVMCompiler {
 
     fn deterministic_id(&self) -> String {
         format!(
-            "llvm-{}",
+            "llvm-v3-{}-nan{}-nv{}-rotable{}-pic{}",
             match self.config.opt_level {
                 inkwell::OptimizationLevel::None => "opt0",
                 inkwell::OptimizationLevel::Less => "optl",
                 inkwell::OptimizationLevel::Default => "optd",
                 inkwell::OptimizationLevel::Aggressive => "opta",
-            }
+            },
+            u8::from(self.config.enable_nan_canonicalization),
+            u8::from(self.config.enable_non_volatile_memops),
+            u8::from(self.config.enable_readonly_funcref_table),
+            u8::from(self.config.is_pic),
         )
     }
 

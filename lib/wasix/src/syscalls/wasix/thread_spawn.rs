@@ -8,7 +8,7 @@ use crate::{
     os::task::thread::WasiMemoryLayout,
     runtime::{
         TaintReason,
-        task_manager::{TaskWasm, TaskWasmRunProperties},
+        task_manager::{TaskWasm, TaskWasmAcceptedExecutionGuard, TaskWasmRunProperties},
     },
     state::context_switching::ContextSwitchingEnvironment,
     syscalls::*,
@@ -60,6 +60,10 @@ pub fn thread_spawn_internal_from_wasi<M: MemorySize>(
 ) -> Result<Tid, Errno> {
     // Now we use the environment and memory references
     let env = ctx.data();
+    if env.vfork.is_some() {
+        tracing::warn!("thread_spawn is undefined in a vfork child");
+        return Err(Errno::Notsup);
+    }
     let memory = unsafe { env.memory_view(&ctx) };
     let runtime = env.runtime.clone();
     let tasks = env.tasks().clone();
@@ -133,10 +137,7 @@ pub fn thread_spawn_internal_using_layout<M: MemorySize>(
     let linker = env_inner.linker().cloned();
 
     // We capture some local variables
-    let state = env.state.clone();
-    let mut thread_env = env.clone();
-    thread_env.thread = thread_handle.as_thread();
-    thread_env.layout = layout;
+    let mut thread_env = env.clone_for_thread_spawn(thread_handle.as_thread(), layout);
 
     // TODO: Currently asynchronous threading does not work with multi
     //       threading in JS but it does work for the main thread. This will
@@ -151,9 +152,18 @@ pub fn thread_spawn_internal_using_layout<M: MemorySize>(
     // calls into the process
     let mut execute_module = {
         let thread_handle = thread_handle;
-        move |ctx: WasiFunctionEnv, mut store: Store| {
+        move |ctx: WasiFunctionEnv,
+              mut store: Store,
+              execution_guard: Option<TaskWasmAcceptedExecutionGuard>| {
             // Call the thread
-            call_module::<M>(ctx, store, start_ptr_offset, thread_handle, rewind_state)
+            call_module::<M>(
+                ctx,
+                store,
+                start_ptr_offset,
+                thread_handle,
+                rewind_state,
+                execution_guard,
+            )
         }
     };
 
@@ -172,10 +182,10 @@ pub fn thread_spawn_internal_using_layout<M: MemorySize>(
     // Now spawn a thread
     trace!("threading: spawning background thread");
     let run = move |props: TaskWasmRunProperties| {
-        execute_module(props.ctx, props.store);
+        execute_module(props.ctx, props.store, props.execution_guard);
     };
 
-    let mut task_wasm = TaskWasm::new(Box::new(run), thread_env, thread_module, false, false)
+    let task_wasm = TaskWasm::new(Box::new(run), thread_env, thread_module, false, false)
         .with_memory(spawn_type);
 
     tasks.task_wasm(task_wasm).map_err(Into::<Errno>::into)?;
@@ -270,6 +280,10 @@ fn handle_thread_result(
                 .on_taint(TaintReason::DlSymbolResolutionFailed(symbol.clone()));
             Ok(Some(ExitCode::from(129)))
         }
+        Ok(WasiError::StoreSnapshot(err)) => {
+            eprintln!("Thread {tid} of process {pid} failed to snapshot store state: {err}");
+            Ok(Some(ExitCode::from(129)))
+        }
         Err(err) => {
             eprintln!("Thread {tid} of process {pid} failed with runtime error: {err}");
             env.data(&store)
@@ -287,6 +301,7 @@ fn call_module<M: MemorySize>(
     start_ptr_offset: M::Offset,
     thread_handle: Arc<WasiThreadHandle>,
     rewind_state: Option<(RewindState, RewindResultType)>,
+    execution_guard: Option<TaskWasmAcceptedExecutionGuard>,
 ) {
     let env = ctx.data(&store);
     let tasks = env.tasks().clone();
@@ -302,6 +317,9 @@ fn call_module<M: MemorySize>(
             rewind_result,
         );
         if res != Errno::Success {
+            let exit_code = res.into();
+            ctx.data().blocking_on_exit(Some(exit_code));
+            thread_handle.set_status_finished(Ok(exit_code));
             return;
         }
     }
@@ -311,11 +329,12 @@ fn call_module<M: MemorySize>(
 
     // If it went to deep sleep then we need to handle that
     if let Err(deep) = ret {
+        let terminal_thread = thread_handle.as_thread();
         // Create the callback that will be invoked when the thread respawns after a deep sleep
         let rewind = deep.rewind;
         let respawn = {
             let tasks = tasks.clone();
-            move |ctx, store, trigger_res| {
+            move |ctx, store, trigger_res, execution_guard| {
                 // Call the thread
                 call_module::<M>(
                     ctx,
@@ -323,14 +342,29 @@ fn call_module<M: MemorySize>(
                     start_ptr_offset,
                     thread_handle,
                     Some((rewind, RewindResultType::RewindWithResult(trigger_res))),
+                    execution_guard,
                 );
             }
         };
 
-        /// Spawns the WASM process after a trigger
-        unsafe {
-            tasks.resume_wasm_after_poller(Box::new(respawn), ctx, store, deep.trigger)
-        };
+        // Spawns the WASM process after a trigger. Successor rejection must
+        // terminalize this exact thread before the current callback releases
+        // its execution lease.
+        if let Err(err) = unsafe {
+            tasks.resume_wasm_after_poller(
+                Box::new(respawn),
+                ctx,
+                store,
+                deep.trigger,
+                execution_guard,
+            )
+        } {
+            tracing::warn!("failed to resume thread after deep sleep: {err}");
+            terminal_thread.set_status_finished(Err(crate::RuntimeError::new(format!(
+                "failed to resume thread after deep sleep: {err}"
+            ))
+            .into()));
+        }
         return;
     };
 

@@ -25,9 +25,13 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 #[allow(unused_imports, dead_code)]
 use tracing::{debug, error, info, trace, warn};
-use virtual_mio::{
-    HandlerGuardState, InterestGuard, InterestHandler, InterestType, Selector, state_as_waker_map,
-};
+use virtual_mio::{HandlerGuardState, InterestHandler, InterestType, Selector, state_as_waker_map};
+
+const TCP_ACCEPT_BACKLOG_DRAIN_HARD_LIMIT: usize = 128;
+
+fn normalize_accept_backlog_limit(backlog: usize) -> usize {
+    backlog.clamp(1, TCP_ACCEPT_BACKLOG_DRAIN_HARD_LIMIT)
+}
 
 #[derive(Debug)]
 pub struct LocalNetworking {
@@ -76,6 +80,24 @@ impl VirtualNetworking for LocalNetworking {
         reuse_port: bool,
         reuse_addr: bool,
     ) -> Result<Box<dyn VirtualTcpListener + Sync>> {
+        self.listen_tcp_with_backlog(
+            addr,
+            only_v6,
+            reuse_port,
+            reuse_addr,
+            TCP_ACCEPT_BACKLOG_DRAIN_HARD_LIMIT,
+        )
+        .await
+    }
+
+    async fn listen_tcp_with_backlog(
+        &self,
+        addr: SocketAddr,
+        only_v6: bool,
+        reuse_port: bool,
+        reuse_addr: bool,
+        backlog: usize,
+    ) -> Result<Box<dyn VirtualTcpListener + Sync>> {
         if let Some(ruleset) = self.ruleset.as_ref()
             && !ruleset.allows_socket(addr, Direction::Inbound)
         {
@@ -93,6 +115,7 @@ impl VirtualNetworking for LocalNetworking {
                     no_delay: None,
                     keep_alive: None,
                     backlog: Default::default(),
+                    accept_backlog_limit: normalize_accept_backlog_limit(backlog),
                     ruleset: self.ruleset.clone(),
                 })
             })
@@ -230,10 +253,30 @@ pub struct LocalTcpListener {
     no_delay: Option<bool>,
     keep_alive: Option<bool>,
     backlog: VecDeque<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)>,
+    accept_backlog_limit: usize,
     ruleset: Option<Ruleset>,
 }
 
 impl LocalTcpListener {
+    fn prime_accept_backlog(&mut self) {
+        // Preserve level-triggered listener readiness for guests even when the
+        // host selector only delivered one edge for a burst of queued accepts.
+        while self.backlog.len() < self.accept_backlog_limit {
+            match self.try_accept_internal() {
+                Ok(child) => self.backlog.push_back(child),
+                Err(NetworkError::WouldBlock) => break,
+                Err(err) => {
+                    tracing::debug!(error = ?err, "failed to prime TCP listener accept backlog");
+                    break;
+                }
+            }
+        }
+
+        if !self.backlog.is_empty() {
+            self.handler_guard.push_interest(InterestType::Readable);
+        }
+    }
+
     fn try_accept_internal(&mut self) -> Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
         match self.stream.accept().map_err(io_err_into_net_error) {
             Ok((stream, addr)) => {
@@ -254,10 +297,10 @@ impl LocalTcpListener {
                 Ok((Box::new(socket), addr))
             }
             Err(NetworkError::WouldBlock) => {
-                if let HandlerGuardState::WakerMap(_, map) = &mut self.handler_guard {
-                    map.pop(InterestType::Readable);
-                    map.pop(InterestType::Writable);
-                }
+                self.handler_guard
+                    .pop_waker_interest(InterestType::Readable);
+                self.handler_guard
+                    .pop_waker_interest(InterestType::Writable);
                 Err(NetworkError::WouldBlock)
             }
             Err(err) => Err(err),
@@ -267,34 +310,27 @@ impl LocalTcpListener {
 
 impl VirtualTcpListener for LocalTcpListener {
     fn try_accept(&mut self) -> Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
-        if let Some(child) = self.backlog.pop_front() {
-            return Ok(child);
-        }
-        self.try_accept_internal()
+        let child = match self.backlog.pop_front() {
+            Some(child) => child,
+            None => self.try_accept_internal()?,
+        };
+
+        self.prime_accept_backlog();
+
+        Ok(child)
     }
 
-    fn set_handler(&mut self, mut handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
-        if let HandlerGuardState::ExternalHandler(guard) = &mut self.handler_guard {
-            match guard.replace_handler(handler) {
-                Ok(()) => return Ok(()),
-                Err(h) => handler = h,
-            }
+    fn set_handler(&mut self, handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
+        self.handler_guard
+            .set_external_handler(
+                &self.selector,
+                &mut self.stream,
+                mio::Interest::READABLE.add(mio::Interest::WRITABLE),
+                handler,
+            )
+            .map_err(io_err_into_net_error)?;
 
-            // the handler could not be replaced so we need to build a new handler instead
-            if let Err(err) = guard.unregister(&mut self.stream) {
-                tracing::debug!("failed to unregister previous token - {}", err);
-            }
-        }
-
-        let guard = InterestGuard::new(
-            &self.selector,
-            handler,
-            &mut self.stream,
-            mio::Interest::READABLE.add(mio::Interest::WRITABLE),
-        )
-        .map_err(io_err_into_net_error)?;
-
-        self.handler_guard = HandlerGuardState::ExternalHandler(guard);
+        self.prime_accept_backlog();
 
         Ok(())
     }
@@ -331,17 +367,9 @@ impl LocalTcpListener {
 
 impl VirtualIoSource for LocalTcpListener {
     fn remove_handler(&mut self) {
-        let mut guard = HandlerGuardState::None;
-        std::mem::swap(&mut guard, &mut self.handler_guard);
-        match guard {
-            HandlerGuardState::ExternalHandler(mut guard) => {
-                guard.unregister(&mut self.stream).ok();
-            }
-            HandlerGuardState::WakerMap(mut guard, _) => {
-                guard.unregister(&mut self.stream).ok();
-            }
-            HandlerGuardState::None => {}
-        }
+        self.handler_guard
+            .remove_external_handler(&mut self.stream)
+            .ok();
     }
 
     fn poll_read_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<usize>> {
@@ -353,9 +381,14 @@ impl VirtualIoSource for LocalTcpListener {
         let map = state_as_waker_map(state, selector, source).map_err(io_err_into_net_error)?;
         map.add(InterestType::Readable, cx.waker());
 
-        if let Ok(child) = self.try_accept_internal() {
-            self.backlog.push_back(child);
-            return Poll::Ready(Ok(1));
+        match self.try_accept_internal() {
+            Ok(child) => {
+                self.backlog.push_back(child);
+                self.prime_accept_backlog();
+                return Poll::Ready(Ok(self.backlog.len()));
+            }
+            Err(NetworkError::WouldBlock) => {}
+            Err(err) => return Poll::Ready(Err(err)),
         }
         Poll::Pending
     }
@@ -369,9 +402,14 @@ impl VirtualIoSource for LocalTcpListener {
         let map = state_as_waker_map(state, selector, source).map_err(io_err_into_net_error)?;
         map.add(InterestType::Writable, cx.waker());
 
-        if let Ok(child) = self.try_accept_internal() {
-            self.backlog.push_back(child);
-            return Poll::Ready(Ok(1));
+        match self.try_accept_internal() {
+            Ok(child) => {
+                self.backlog.push_back(child);
+                self.prime_accept_backlog();
+                return Poll::Ready(Ok(self.backlog.len()));
+            }
+            Err(NetworkError::WouldBlock) => {}
+            Err(err) => return Poll::Ready(Err(err)),
         }
         Poll::Pending
     }
@@ -563,9 +601,8 @@ impl VirtualConnectedSocket for LocalTcpStream {
         let ret = self.stream.write(data).map_err(io_err_into_net_error);
         match &ret {
             Ok(0) | Err(NetworkError::WouldBlock) => {
-                if let HandlerGuardState::WakerMap(_, map) = &mut self.handler_guard {
-                    map.pop(InterestType::Writable);
-                }
+                self.handler_guard
+                    .pop_waker_interest(InterestType::Writable);
             }
             _ => {}
         }
@@ -588,15 +625,37 @@ impl VirtualConnectedSocket for LocalTcpStream {
             if !peek {
                 self.buffer.advance(amt);
             }
+            if peek || !self.buffer.is_empty() {
+                self.handler_guard.push_interest(InterestType::Readable);
+            }
             return Ok(amt);
         }
 
-        if peek {
+        let ret = if peek {
             self.stream.peek(buf)
         } else {
             self.stream.read(buf)
         }
-        .map_err(io_err_into_net_error)
+        .map_err(io_err_into_net_error);
+
+        match &ret {
+            Ok(0) => self.handler_guard.push_interest(InterestType::Closed),
+            Ok(_) if peek => self.handler_guard.push_interest(InterestType::Readable),
+            Ok(_) => {
+                #[cfg(not(target_os = "windows"))]
+                prime_socket_read_readiness(&mut self.handler_guard, self.stream.as_raw_fd());
+            }
+            Err(NetworkError::WouldBlock) => {
+                self.handler_guard
+                    .pop_waker_interest(InterestType::Readable);
+            }
+            Err(NetworkError::ConnectionAborted) | Err(NetworkError::ConnectionReset) => {
+                self.handler_guard.push_interest(InterestType::Closed);
+            }
+            Err(_) => self.handler_guard.push_interest(InterestType::Error),
+        }
+
+        ret
     }
 }
 
@@ -651,29 +710,17 @@ impl VirtualSocket for LocalTcpStream {
         }
     }
 
-    fn set_handler(&mut self, mut handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
-        if let HandlerGuardState::ExternalHandler(guard) = &mut self.handler_guard {
-            match guard.replace_handler(handler) {
-                Ok(()) => return Ok(()),
-                Err(h) => handler = h,
-            }
-
-            // the handler could not be replaced so we need to build a new handler instead
-            if let Err(err) = guard.unregister(&mut self.stream) {
-                tracing::debug!("failed to unregister previous token - {}", err);
-            }
-        }
-
-        let guard = InterestGuard::new(
-            &self.selector,
-            handler,
-            &mut self.stream,
-            mio::Interest::READABLE.add(mio::Interest::WRITABLE),
-        )
-        .map_err(io_err_into_net_error)?;
-
-        self.handler_guard = HandlerGuardState::ExternalHandler(guard);
-
+    fn set_handler(&mut self, handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
+        self.handler_guard
+            .set_external_handler(
+                &self.selector,
+                &mut self.stream,
+                mio::Interest::READABLE.add(mio::Interest::WRITABLE),
+                handler,
+            )
+            .map_err(io_err_into_net_error)?;
+        #[cfg(not(target_os = "windows"))]
+        prime_socket_readiness(&mut self.handler_guard, self.stream.as_raw_fd());
         Ok(())
     }
 }
@@ -698,17 +745,9 @@ impl LocalTcpStream {
 
 impl VirtualIoSource for LocalTcpStream {
     fn remove_handler(&mut self) {
-        let mut guard = HandlerGuardState::None;
-        std::mem::swap(&mut guard, &mut self.handler_guard);
-        match guard {
-            HandlerGuardState::ExternalHandler(mut guard) => {
-                guard.unregister(&mut self.stream).ok();
-            }
-            HandlerGuardState::WakerMap(mut guard, _) => {
-                guard.unregister(&mut self.stream).ok();
-            }
-            HandlerGuardState::None => {}
-        }
+        self.handler_guard
+            .remove_external_handler(&mut self.stream)
+            .ok();
     }
 
     fn poll_read_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<usize>> {
@@ -738,6 +777,39 @@ impl VirtualIoSource for LocalTcpStream {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
             Err(err) => Poll::Ready(Err(io_err_into_net_error(err))),
         }
+    }
+
+    fn poll_read_ready_direct(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<usize>> {
+        #[cfg(target_os = "windows")]
+        {
+            return self.poll_read_ready(cx);
+        }
+
+        if !self.buffer.is_empty() {
+            return Poll::Ready(Ok(self.buffer.len()));
+        }
+
+        let (state, selector, stream, _) = self.split_borrow();
+        let map = state_as_waker_map(state, selector, stream).map_err(io_err_into_net_error)?;
+        map.pop(InterestType::Readable);
+        map.add(InterestType::Readable, cx.waker());
+        map.add(InterestType::Closed, cx.waker());
+
+        if map.has_interest(InterestType::Closed) {
+            return Poll::Ready(Ok(0));
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        if let Some(revents) = libc_poll(
+            stream.as_raw_fd(),
+            libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        ) {
+            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                return Poll::Ready(Ok(1));
+            }
+        }
+
+        Poll::Pending
     }
 
     fn poll_write_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<usize>> {
@@ -785,6 +857,46 @@ fn libc_poll(fd: RawFd, events: libc::c_short) -> Option<libc::c_short> {
     match ret == 1 {
         true => Some(fds[0].revents),
         false => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn prime_socket_readiness(handler_guard: &mut HandlerGuardState, fd: RawFd) {
+    let Some(revents) = libc_poll(
+        fd,
+        libc::POLLIN | libc::POLLOUT | libc::POLLHUP | libc::POLLERR,
+    ) else {
+        return;
+    };
+
+    if (revents & libc::POLLIN) != 0 {
+        handler_guard.push_interest(InterestType::Readable);
+    }
+    if (revents & libc::POLLOUT) != 0 {
+        handler_guard.push_interest(InterestType::Writable);
+    }
+    if (revents & libc::POLLHUP) != 0 {
+        handler_guard.push_interest(InterestType::Closed);
+    }
+    if (revents & libc::POLLERR) != 0 {
+        handler_guard.push_interest(InterestType::Error);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn prime_socket_read_readiness(handler_guard: &mut HandlerGuardState, fd: RawFd) {
+    let Some(revents) = libc_poll(fd, libc::POLLIN | libc::POLLHUP | libc::POLLERR) else {
+        return;
+    };
+
+    if (revents & libc::POLLIN) != 0 {
+        handler_guard.push_interest(InterestType::Readable);
+    }
+    if (revents & libc::POLLHUP) != 0 {
+        handler_guard.push_interest(InterestType::Closed);
+    }
+    if (revents & libc::POLLERR) != 0 {
+        handler_guard.push_interest(InterestType::Error);
     }
 }
 
@@ -910,9 +1022,8 @@ impl VirtualConnectionlessSocket for LocalUdpSocket {
             .map_err(io_err_into_net_error);
         match &ret {
             Ok(0) | Err(NetworkError::WouldBlock) => {
-                if let HandlerGuardState::WakerMap(_, map) = &mut self.handler_guard {
-                    map.pop(InterestType::Writable);
-                }
+                self.handler_guard
+                    .pop_waker_interest(InterestType::Writable);
             }
             _ => {}
         }
@@ -925,12 +1036,30 @@ impl VirtualConnectionlessSocket for LocalUdpSocket {
         peek: bool,
     ) -> Result<(usize, SocketAddr)> {
         let buf: &mut [u8] = unsafe { std::mem::transmute(buf) };
-        if peek {
+        let ret = if peek {
             self.socket.peek_from(buf)
         } else {
             self.socket.recv_from(buf)
         }
-        .map_err(io_err_into_net_error)
+        .map_err(io_err_into_net_error);
+
+        match &ret {
+            Ok(_) if peek => self.handler_guard.push_interest(InterestType::Readable),
+            Ok(_) => {
+                #[cfg(not(target_os = "windows"))]
+                prime_socket_read_readiness(&mut self.handler_guard, self.socket.as_raw_fd());
+            }
+            Err(NetworkError::WouldBlock) => {
+                self.handler_guard
+                    .pop_waker_interest(InterestType::Readable);
+            }
+            Err(NetworkError::ConnectionAborted) | Err(NetworkError::ConnectionReset) => {
+                self.handler_guard.push_interest(InterestType::Closed);
+            }
+            Err(_) => self.handler_guard.push_interest(InterestType::Error),
+        }
+
+        ret
     }
 }
 
@@ -951,31 +1080,17 @@ impl VirtualSocket for LocalUdpSocket {
         Ok(SocketStatus::Opened)
     }
 
-    fn set_handler(&mut self, mut handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
-        if let HandlerGuardState::ExternalHandler(guard) = &mut self.handler_guard {
-            match guard.replace_handler(handler) {
-                Ok(()) => {
-                    return Ok(());
-                }
-                Err(h) => handler = h,
-            }
-
-            // the handler could not be replaced so we need to build a new handler instead
-            if let Err(err) = guard.unregister(&mut self.socket) {
-                tracing::debug!("failed to unregister previous token - {}", err);
-            }
-        }
-
-        let guard = InterestGuard::new(
-            &self.selector,
-            handler,
-            &mut self.socket,
-            mio::Interest::READABLE.add(mio::Interest::WRITABLE),
-        )
-        .map_err(io_err_into_net_error)?;
-
-        self.handler_guard = HandlerGuardState::ExternalHandler(guard);
-
+    fn set_handler(&mut self, handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
+        self.handler_guard
+            .set_external_handler(
+                &self.selector,
+                &mut self.socket,
+                mio::Interest::READABLE.add(mio::Interest::WRITABLE),
+                handler,
+            )
+            .map_err(io_err_into_net_error)?;
+        #[cfg(not(target_os = "windows"))]
+        prime_socket_readiness(&mut self.handler_guard, self.socket.as_raw_fd());
         Ok(())
     }
 }
@@ -994,17 +1109,9 @@ impl LocalUdpSocket {
 
 impl VirtualIoSource for LocalUdpSocket {
     fn remove_handler(&mut self) {
-        let mut guard = HandlerGuardState::None;
-        std::mem::swap(&mut guard, &mut self.handler_guard);
-        match guard {
-            HandlerGuardState::ExternalHandler(mut guard) => {
-                guard.unregister(&mut self.socket).ok();
-            }
-            HandlerGuardState::WakerMap(mut guard, _) => {
-                guard.unregister(&mut self.socket).ok();
-            }
-            HandlerGuardState::None => {}
-        }
+        self.handler_guard
+            .remove_external_handler(&mut self.socket)
+            .ok();
     }
 
     fn poll_read_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<usize>> {
