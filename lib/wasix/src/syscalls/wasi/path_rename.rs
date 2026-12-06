@@ -270,11 +270,20 @@ pub fn path_rename_internal(
     if need_create {
         let mut guard = target_parent_inode.write();
         if let Kind::Dir { entries, .. } = guard.deref_mut() {
-            let result = entries.insert(target_entry_name.clone(), source_entry);
-            assert!(
-                result.is_none(),
-                "fatal error: race condition on filesystem detected or internal logic error"
-            );
+            // `need_create` was decided under an earlier read lock. Another
+            // instance sharing this filesystem may have renamed onto the same
+            // name since: two PostgreSQL backends writing a temp file and
+            // renaming it over pg_internal.init, say. The host rename above
+            // already replaced the file atomically, as POSIX rename does, so
+            // replace the cached entry too. Asserting here panicked a runtime
+            // thread while it held inode locks, poisoning them for every
+            // later file operation in the process.
+            if entries
+                .insert(target_entry_name.clone(), source_entry)
+                .is_some()
+            {
+                debug!("path_rename: replaced a concurrently created target entry");
+            }
         }
     }
 
