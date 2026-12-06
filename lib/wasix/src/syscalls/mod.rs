@@ -357,6 +357,10 @@ where
                 if processed_guest_signal {
                     return Poll::Ready(Ok(Err(Errno::Intr)));
                 }
+                // Woken because the process exited (WasiProcess::exit_other_threads).
+                if let Some(exit_code) = self.ctx.data().should_exit() {
+                    return Poll::Ready(Err(WasiError::Exit(exit_code)));
+                }
                 self.ctx.data().thread.signals_subscribe(cx.waker());
             }
             Poll::Pending

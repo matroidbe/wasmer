@@ -17,7 +17,12 @@ pub fn proc_exit2<M: MemorySize>(
     WasiEnv::do_pending_operations(&mut ctx)?;
 
     let Some(mut vfork) = ctx.data_mut().vfork.take() else {
-        // Not in a vfork, just exit normally
+        // Not in a vfork, just exit normally. exit() ends the whole process: stop any other
+        // threads too, or the process never quiesces (see WasiProcess::exit_other_threads).
+        let process = ctx.data().process.clone();
+        if process.active_threads() > 1 {
+            process.exit_other_threads(code);
+        }
         return Err(WasiError::Exit(code));
     };
 

@@ -1741,6 +1741,21 @@ impl WasiProcess {
     }
 
     /// Terminate the process and all its threads
+    /// POSIX `exit()` semantics for a multi-threaded process: mark every thread finished
+    /// with `exit_code` and wake each one, so threads parked in a wait (futex, poll, sleep)
+    /// observe `should_exit()` and leave instead of keeping the process alive. Without this a
+    /// PostgreSQL backend whose extension started a thread pool (rayon, Polars, HiGHS) never
+    /// quiesces after exit and the postmaster waits for it forever. Threads are signalled
+    /// directly (not via `signal_process`, which forwards to children while waiting), with
+    /// `Sigwakeup`, which never reaches a guest signal handler.
+    pub fn exit_other_threads(&self, exit_code: ExitCode) {
+        let guard = self.inner.0.lock().unwrap();
+        for thread in guard.threads.values() {
+            thread.set_status_finished(Ok(exit_code));
+            thread.signal(Signal::Sigwakeup);
+        }
+    }
+
     pub fn terminate(&self, exit_code: ExitCode) {
         // FIXME: this is wrong, threads might still be running!
         // Need special logic for the main thread.
