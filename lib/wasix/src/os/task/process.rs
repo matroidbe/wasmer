@@ -1569,7 +1569,11 @@ impl WasiProcess {
             Some(a) => a,
         };
 
-        let now = platform_clock_time_get(Snapshot0Clockid::Monotonic, 1_000_000).unwrap() as u128;
+        let now = monotonic_nanos();
+        #[cfg(not(target_family = "wasm"))]
+        let generation = super::signal::interval_timer::next_generation();
+        #[cfg(target_family = "wasm")]
+        let generation = 0;
         inner.signal_intervals.insert(
             signal,
             WasiSignalInterval {
@@ -1577,8 +1581,12 @@ impl WasiProcess {
                 interval,
                 last_signal: now,
                 repeat,
+                generation,
             },
         );
+        drop(inner);
+        #[cfg(not(target_family = "wasm"))]
+        super::signal::interval_timer::schedule(&self.inner, signal, generation, interval);
     }
 
     /// Returns the number of active threads for this process
@@ -1767,6 +1775,17 @@ impl WasiProcess {
 }
 
 /// Signals all the threads in this process
+/// The monotonic clock interval signals are measured on, in nanoseconds.
+pub(crate) fn monotonic_nanos() -> u128 {
+    platform_clock_time_get(Snapshot0Clockid::Monotonic, 1_000_000).unwrap() as u128
+}
+
+/// Delivers `signal` to a process from outside any of its threads (the
+/// interval timer).
+pub(crate) fn signal_process_cell(process: &LockableWasiProcessInner, signal: Signal) {
+    signal_process_internal(process, signal);
+}
+
 fn signal_process_internal(process: &LockableWasiProcessInner, signal: Signal) {
     #[allow(unused_mut)]
     let mut guard = process.0.lock().unwrap();

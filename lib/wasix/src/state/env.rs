@@ -1006,6 +1006,11 @@ impl WasiEnv {
                             signals.push(signal.signal);
                         }
                     }
+                    // A one-shot timer (setitimer with a zero it_interval)
+                    // fires once.
+                    inner
+                        .signal_intervals
+                        .retain(|_, signal| signal.repeat || signal.last_signal != now);
                 }
             }
 

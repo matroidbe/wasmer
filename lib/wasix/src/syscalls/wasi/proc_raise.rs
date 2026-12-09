@@ -32,7 +32,9 @@ pub fn proc_raise_interval(
     let env = ctx.data();
     let interval = match interval {
         0 => None,
-        a => Some(Duration::from_millis(a)),
+        // A `Timestamp`, so nanoseconds (wasix-libc's setitimer sends it_value
+        // in nanoseconds).
+        a => Some(Duration::from_nanos(a)),
     };
     let repeat = matches!(repeat, Bool::True);
     env.process.signal_interval(sig, interval, repeat);
